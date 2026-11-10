@@ -271,7 +271,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if CGPreflightScreenCaptureAccess() { self?.renderer?.showCard(OverlayState(tone: .warning, icon: "exclamationmark.triangle.fill", title: "Screen capture problem", message: msg), seconds: 8) } else { self?.permissionMissing() }
         }
         capture.ownWindowIDs = {
-            let ids = { NSApp.windows.map { CGWindowID($0.windowNumber) } }
+            let ids = {
+                NSApp.windows.compactMap { window -> CGWindowID? in
+                    // AppKit can list windows that do not have a window number yet.
+                    let number = window.windowNumber
+                    guard number > 0 else { return nil }
+                    return CGWindowID(exactly: number)
+                }
+            }
             return Thread.isMainThread ? ids() : DispatchQueue.main.sync(execute: ids)
         }
         capture.onStarted = { [weak self] in
@@ -1242,6 +1249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func toggleLockRoll() {
         setting({ settings.lockRoll.toggle() }, settings.lockRoll ? "Roll unlocked" : "Roll locked — follows your head tilt")
+        renderer?.recenter()
     }
 
     @objc func toggleSteady() {

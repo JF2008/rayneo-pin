@@ -189,6 +189,8 @@ struct Fusion {
 
     var q = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1) // device -> world
     var bias: SIMD3<Double>
+    /// A session-only correction from another sensor. Keep it out of the glasses' calibration.
+    var referenceBias = SIMD3<Double>.zero
     var omega = SIMD3<Double>.zero // bias-corrected angular velocity, rad/s
     private(set) var state: State
     var mode = Mode.complementary
@@ -245,7 +247,8 @@ struct Fusion {
         kalman.reset()
     }
 
-    mutating func update(acc: SIMD3<Double>, gyro rawGyro: SIMD3<Double>, temperature t: Double, tick: UInt32) {
+    mutating func update(acc: SIMD3<Double>, gyro rawGyro: SIMD3<Double>, temperature t: Double, tick: UInt32,
+                         allowRestBias: Bool = true) {
         let gyro = rawGyro * scale
         if !initialized {
             guard simd_length(acc) > 1 else { return }
@@ -295,12 +298,11 @@ struct Fusion {
         let k = min(dt / 0.5, 1)
         lpGyro += (gyro - lpGyro) * k
         lpAcc += (acc - lpAcc) * k
-        // Unlike VQF (2 °/s), only small corrections to the current bias count as rest: on a head, a
-        // slow 1–2 °/s turn is indistinguishable from bias and must not be absorbed. Large errors are
-        // the startup/table calibration's job.
+        // A slow turn can pass the stillness checks while worn. Only learn a resting bias when
+        // the proximity sensor confirms the glasses are off the head.
         let correction = lpGyro - bias
         let accJitter = simd_length(acc - lpAcc)
-        let resting = simd_length(gyro - lpGyro) < 2 * Fusion.deg
+        let resting = allowRestBias && simd_length(gyro - lpGyro) < 2 * Fusion.deg
             && max(abs(correction.x), abs(correction.y), abs(correction.z)) < 0.6 * Fusion.deg
             && accJitter < 0.5
         stillTime = resting ? stillTime + dt : 0
@@ -311,15 +313,18 @@ struct Fusion {
                 restSampleTime = 0
                 temperature.add(temperature: temperatureNow, bias: lpGyro, weight: 1)
             }
+        } else if !resting {
+            restSampleTime = 0
         }
 
-        let w = gyro - bias
+        let correctedGyro = gyro - referenceBias
+        let w = correctedGyro - bias
         omega = w
         turned += q.act(w).y * dt
 
         if mode == .kalman {
-            accelRejected = !kalman.update(q: &q, bias: &bias, gyro: gyro, acc: acc, accJitter: accJitter, dt: dt)
-            omega = gyro - bias
+            accelRejected = !kalman.update(q: &q, bias: &bias, gyro: correctedGyro, acc: acc, accJitter: accJitter, dt: dt)
+            omega = correctedGyro - bias
             return
         }
 
@@ -607,9 +612,9 @@ final class IMU {
         return fusion.bias
     }
 
-    /// Small correction to the gyro bias from another reference (the AirPods), rad/s.
-    func adjustBias(_ delta: SIMD3<Double>) {
-        lock.lock(); fusion.bias += delta; lock.unlock()
+    /// Temporary correction from a paired reference, separate from the saved gyro calibration.
+    func setReferenceBias(_ bias: SIMD3<Double>) {
+        lock.lock(); fusion.referenceBias = bias; lock.unlock()
     }
 
     var scale: SIMD3<Double> {
@@ -717,7 +722,10 @@ final class IMU {
             rateCount += 1
             let hostTime = CACurrentMediaTime()
             lock.lock()
-            fusion.update(acc: acc, gyro: gyro, temperature: f(28), tick: tick)
+            let proximity = f(44)
+            updateWorn(proximity, hostTime)
+            fusion.update(acc: acc, gyro: gyro, temperature: f(28), tick: tick,
+                          allowRestBias: !self.raw.worn && proximity > 300 && proximity < 5000)
             // Resting (not worn): 10 rows a second are enough to follow the bias and cooling.
             if Telemetry.shared.enabled, !self.raw.asleep || hostTime - lastRestLog >= 0.1 {
                 if self.raw.asleep { lastRestLog = hostTime }
@@ -728,8 +736,7 @@ final class IMU {
             self.raw.acc = acc
             self.raw.gyro = gyro
             self.raw.temperature = f(28)
-            self.raw.proximity = f(44)
-            updateWorn(f(44), hostTime)
+            self.raw.proximity = proximity
             self.raw.light = f(48)
             if now.timeIntervalSince(rateStart) >= 1 {
                 self.raw.rate = Double(rateCount) / now.timeIntervalSince(rateStart)

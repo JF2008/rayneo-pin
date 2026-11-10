@@ -47,6 +47,27 @@ do {
     check(simd_length(f.bias - bias) < 0.03 * deg, String(format: "rest bias learned (error %.3f °/s)", simd_length(f.bias - bias) / deg))
 }
 
+// Slow yaw has constant gravity and can look like rest. While worn it must stay real motion.
+do {
+    var f = Fusion(bias: .zero)
+    var tick: UInt32 = 0
+    for _ in 0..<10_000 {
+        tick &+= 20
+        f.update(acc: g, gyro: SIMD3(0, 0.35 * deg, 0), temperature: 36, tick: tick, allowRestBias: false)
+    }
+    check(abs(degrees(f.q.yawPitch.yaw) - 7) < 0.05 && f.bias == .zero && f.temperature.isEmpty,
+          "slow turns while worn do not contaminate the resting bias or temperature model")
+
+    let actualBias = SIMD3(0, 0.15 * deg, 0)
+    f.referenceBias = SIMD3(0, 0.10 * deg, 0)
+    for _ in 0..<15_000 {
+        tick &+= 20
+        f.update(acc: g, gyro: actualBias, temperature: 36, tick: tick)
+    }
+    check(simd_length(f.bias - actualBias) < 0.01 * deg && abs(f.omega.y + 0.10 * deg) < 0.01 * deg,
+          "resting glasses learn their own bias while applying a separate temporary reference")
+}
+
 // 2. Both filters keep pitch/roll level while turning, with a pitch-axis bias; Kalman also learns it.
 for mode in [Fusion.Mode.complementary, .kalman] {
     var f = Fusion(bias: .zero)
@@ -132,17 +153,23 @@ do {
     let target = simd_quatd(angle: 0.3, axis: SIMD3(0, 1, 0))
     var q = simd_quatd.identity
     e.reset(.identity)
-    for _ in 0..<240 { q = e.filter(target, dt: 1 / 120) }
+    for _ in 0..<360 { q = e.filter(target, gyro: .zero, dt: 1 / 120) }
     check(shortestAngle(q, target) < 0.001, "1€ converges on a still pose")
     var lagMax = 0.0
     var truth = simd_quatd.identity
     e.reset(truth)
     for i in 0..<120 {
         truth = simd_quatd(angle: 1.5 * Double(i) / 120, axis: SIMD3(0, 1, 0)) // 1.5 rad/s turn
-        q = e.filter(truth, dt: 1 / 120)
+        q = e.filter(truth, gyro: SIMD3(0, 1.5, 0), dt: 1 / 120)
         if i > 30 { lagMax = max(lagMax, shortestAngle(q, truth)) }
     }
     check(lagMax < 2 * deg && q.vector.x.isFinite, String(format: "1€ lag during a 86 °/s turn: %.2f°", lagMax / deg))
+
+    e.reset(.identity)
+    let glitch = simd_quatd(angle: 0.8 * deg, axis: SIMD3(0, 0, 1))
+    _ = e.filter(glitch, gyro: .zero, dt: 1 / 120)
+    q = e.filter(glitch, gyro: .zero, dt: 1 / 120)
+    check(shortestAngle(.identity, q) < 0.05 * deg, "a brief roll error without gyro motion does not open the pose filter")
 }
 
 // 7. AirPods calibration: tilted in the ears, 60 ms Bluetooth delay, noisy. Must finish within
@@ -280,6 +307,36 @@ do {
         worstCapped = max(worstCapped, abs(glassesYaw + capped.correction))
     }
     check(worstTrusted < 4 * deg, String(format: "a false 1 °/s glasses turn: the screen slides at most %.1f° (was %.1f°)", worstTrusted / deg, worstCapped / deg))
+}
+
+// A small tilt in the glasses' fit should not leave a slanted screen immediately after recentering.
+do {
+    let pose = simd_quatd.ypr(SIMD3(18, -9, 6) * deg)
+    var params = Renderer.Params()
+    let anchor = Renderer.centeredAnchor(pose, params)
+    check(shortestAngle(anchor, pose) < 1e-6, "recenter aligns the pinned screen with the current viewing angle")
+    let tilt = simd_quatd(angle: 5 * deg, axis: SIMD3(0, 0, 1))
+    check(shortestAngle(anchor.inverse * (pose * tilt), tilt) < 1e-6, "the recentered screen remains pinned as the head tilts")
+    params.lockRoll = true
+    check(abs(Renderer.centeredAnchor(pose, params).ypr.z) < 1e-6, "locking roll keeps the level reference for head-following modes")
+}
+
+do {
+    let texture = SIMD2<Double>(1600, 900)
+    let center = SIMD2<Double>(960, 540)
+    let relative = [SIMD2(-800.0, -450.0), SIMD2(800, -450), SIMD2(-800, 450), SIMD2(800, 450)]
+    let shift = SIMD2(0.4, -0.25)
+    let near = Renderer.pixelAlignment(relative.map { $0 + center + shift }, center: center + shift, texture: texture)
+    check(near?.origin == SIMD2(160, 90) && near?.blend == 1, "a level screen still aligns to exact pixels")
+    let angle = 0.5 * deg
+    let tilted = relative.map { point in
+        center + SIMD2(point.x * cos(angle) - point.y * sin(angle), point.x * sin(angle) + point.y * cos(angle))
+    }
+    check(Renderer.pixelAlignment(tilted, center: center, texture: texture) == nil, "pixel lock does not flatten a small real tilt")
+    let atRest = Renderer.motionSharpness(0.8, motion: 0)
+    let slow = Renderer.motionSharpness(0.8, motion: 0.5)
+    let fast = Renderer.motionSharpness(0.8, motion: 1)
+    check(atRest > slow && slow > fast && fast > 0.45, "sharpness eases down through turns without switching off")
 }
 
 print(failures == 0 ? "All tests passed" : "\(failures) test(s) failed")

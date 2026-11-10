@@ -34,9 +34,9 @@ On = enabled by default.
 | Option | Default | What to look for |
 |---|---|---|
 | Sharpening Style: Adaptive (RCAS) / **Unsharp Mask** | Unsharp | AMD's per-pixel sharpening; it can't draw halos. The unsharp mask is clamped to the neighbouring pixels so it can't overshoot, and scored best in the render lab. Compare at High sharpness. |
-| Sharpen Only When Still | on | Text shouldn't "crawl" while you turn. It sharpens back once you stop. |
+| Soften Sharpening During Turns | on | Keeps some edge contrast during turns and eases back to full sharpening when you stop. |
 | Smart Sampling | on | Bicubic (Catmull-Rom) when the screen is enlarged, 4× rotated-grid sampling when shrunk. Look at small text at zoom 120% and 70%. |
-| Pixel Lock When Still | on | Near 100% scale the zoom snaps to exactly 1:1. When you hold still and look at the screen roughly straight on, it eases onto the pixel grid in ¼ s with no resampling, so text should look like a real monitor. Developer mode: `pixel lock 100%`, `1:1 fix ×…`. Best with Virtual Display › Crisp. In Glasses Screen mode it only engages around 120% zoom. Watch for a faint "settle" of the edges when it engages; open an issue if it bothers you. |
+| Pixel Lock When Still | on | Near 1:1 scale, hold still and recenter. The image eases onto the pixel grid only when all four corners are already within about one pixel, so the screen keeps its pinned angle. Developer mode: `pixel lock 100%`, `1:1 fix ×…`. |
 | Curved Ultrawide Screen | on | 21:9 and wider bend around you, so the edges are as far away and as sharp as the middle. |
 | Warmth / Brightness | off / 100% | Night comfort. Software only: I didn't find RayNeo's hardware brightness command. |
 
@@ -58,8 +58,8 @@ On = enabled by default.
 |---|---|---|
 | Sensor Fusion: Complementary / **Kalman** | Complementary | The Kalman filter keeps the gyro bias as part of its state and rejects shakes statistically. Try it for a while and compare drift. |
 | Strict Gravity Rejection | on | Ignores the accelerometer while you accelerate (walking, nodding fast), so pitch/roll don't wobble. Developer mode shows `GRAVITY REJECTED` while it's ignoring it. |
-| Temperature Compensation | on | Learns bias vs. temperature from every rest period, and corrects as the glasses warm up. Developer mode: `temp model` shows the slope once it has seen 1.5 °C of range. That takes a few rest periods during warm-up. Saved between sessions. |
-| Learn Gyro Bias from AirPods | on | Apple keeps the AirPods' gyro calibrated, so any steady difference is the glasses' bias, on all three axes, even while moving. Developer mode: `bias learn` (residual and total applied). |
+| Temperature Compensation | on | Learns from still periods with the glasses off your head and from deliberate calibration. Developer mode: `temp model` shows the slope once it has seen 1.5 °C of range. Saved between sessions. |
+| Learn Gyro Bias from AirPods | on | Uses a trusted AirPods fit to apply small corrections while tracking. The adjustments are separate from the glasses' saved calibration. Developer mode: `bias learn` (residual and total applied). |
 | Learn Gyro Sensitivity from AirPods | off | Corrects scale error (it can feel like "swimming" even with the right FOV). Slow, and capped at ±2% per step. |
 | Calibrate Turn Sensitivity (⌃⌥G) | — | Look at something, press ⌃⌥G, turn around once, look at it again, press ⌃⌥G. It refuses if the turn wasn't whole. |
 | Mac Camera as Drift Reference | off | The Mac's camera tells which way your face points; that never drifts. It learns the direction while you turn, then says "locked on". Developer mode: `CAMERA` line. Works while your face is within ~30° of the camera. The glasses may hide part of your face. |

@@ -399,8 +399,8 @@ struct SettingsView: View {
                 }
                 ToggleRow(title: "Resize text like macOS", detail: "Removes the glow around light text and the thinning of dark text.", isOn: m.flag("gammaResample"))
                 ToggleRow(title: "Sharper sampling", detail: "Bicubic instead of bilinear: crisp strokes even while the screen moves.", isOn: m.flag("smartFilter"))
-                ToggleRow(title: "Sharpen only when still", detail: "No crawling text while you turn your head.", isOn: m.flag("motionSharpen"))
-                ToggleRow(title: "Pixel lock when still", detail: "Near 100% scale, the screen settles onto exact pixels, like a real monitor.", isOn: m.flag("pixelLock"))
+                ToggleRow(title: "Soften sharpening during turns", detail: "Keeps text sharp while reducing shimmer as you turn.", isOn: m.flag("motionSharpen"))
+                ToggleRow(title: "Pixel lock when still", detail: "Aligns the screen to exact pixels when it is already nearly aligned.", isOn: m.flag("pixelLock"))
             } header: {
                 Text("Text clarity")
             } footer: {
@@ -455,7 +455,7 @@ struct SettingsView: View {
             Section("Follow your head on these axes") {
                 ToggleRow(title: "Yaw — left/right", detail: "⌃⌥Y", isOn: m.value(\.lockYaw) { _ in m.app.renderer?.recenter() })
                 ToggleRow(title: "Pitch — up/down", detail: "⌃⌥P", isOn: m.value(\.lockPitch) { _ in m.app.renderer?.recenter() })
-                ToggleRow(title: "Roll — tilt", detail: "⌃⌥E", isOn: m.value(\.lockRoll))
+                ToggleRow(title: "Roll — tilt", detail: "⌃⌥E", isOn: m.value(\.lockRoll) { _ in m.app.renderer?.recenter() })
             }
         }
     }

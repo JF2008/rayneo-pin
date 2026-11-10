@@ -63,23 +63,25 @@ enum FramePacing: String, CaseIterable {
 /// The cutoff frequency rises with angular speed. Monado uses it for head poses.
 struct OneEuroQuat {
     var minCutoff = 0.4 // Hz, at rest
-    var beta = 20.0 // Hz per rad/s: a 0.3 rad/s (17 °/s) turn opens the filter to ~6 Hz
-    var dCutoff = 2.0 // Hz, for the speed estimate
+    var beta = 26.0 // Hz per rad/s
+    var dCutoff = 4.0 // Hz, for the gyro estimate
     private var value: simd_quatd?
-    private var lastInput: simd_quatd?
-    private var speed = 0.0
+    private var velocity = SIMD3<Double>.zero
     private(set) var cutoff = 0.0
 
-    mutating func reset(_ q: simd_quatd) { value = q; lastInput = q; speed = 0 }
+    mutating func reset(_ q: simd_quatd) {
+        value = q
+        velocity = .zero
+        cutoff = minCutoff
+    }
 
-    mutating func filter(_ input: simd_quatd, dt: Double) -> simd_quatd {
-        guard let prev = value, let last = lastInput, dt > 0 else { reset(input); return input }
+    mutating func filter(_ input: simd_quatd, gyro: SIMD3<Double>, dt: Double) -> simd_quatd {
+        guard let prev = value, dt > 0 else { reset(input); return input }
         var q = input
         if simd_dot(prev.vector, q.vector) < 0 { q = simd_quatd(vector: -q.vector) }
-        lastInput = q
-        let raw = shortestAngle(last, q) / dt
-        speed += (raw - speed) * OneEuroQuat.alpha(dCutoff, dt)
-        cutoff = minCutoff + beta * speed
+        // A signed gyro average responds to turns without treating pose jitter as head motion.
+        velocity += (gyro - velocity) * OneEuroQuat.alpha(dCutoff, dt)
+        cutoff = minCutoff + beta * simd_length(velocity)
         let out = simd_slerp(prev, q, OneEuroQuat.alpha(cutoff, dt))
         value = out
         return out
@@ -115,7 +117,7 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         var developer = false
         // Readability
         var sharpenStyle = SharpenStyle.unsharp
-        var motionSharpen = true // full sharpening when still, none while turning (no crawling)
+        var motionSharpen = true // soften sharpening while turning to limit shimmer
         var smartFilter = true // Catmull-Rom near 1:1 and when magnified, RGSS when shrunk further
         var pixelLock = true // still + ~1:1 scale: draw exactly on the pixel grid
         var curved = true // ultrawide screens bend around you
@@ -574,6 +576,7 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         }
         thread.qualityOfService = .userInteractive
         thread.name = "RayNeoPin render"
+        imu.setReferenceBias(.zero)
         thread.start()
         self.thread = thread
     }
@@ -788,9 +791,8 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         let p = params
         let recenterNow = recenterRequested
         recenterRequested = false
-        if airPodsResetRequested || (p.tracking == .glasses && devBiasApplied != .zero) {
-            // Whatever was learned from the AirPods goes with them.
-            imu.adjustBias(-devBiasApplied)
+        if airPodsResetRequested || ((!p.airPodsBias || p.tracking == .glasses) && devBiasApplied != .zero) {
+            imu.setReferenceBias(.zero)
             devBiasApplied = .zero
             biasResidual = .zero
             biasLearnTime = 0
@@ -1030,11 +1032,12 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
             if recenterNow, p.telemetry { Telemetry.shared.event("recenter", time: frameStart) }
             if recenterNow { calibration.restartSweeps() } // the guided turn starts again from here
             if recenterNow || !hasPose {
-                let yp = pose.yawPitch
-                anchor = .yawPitch(yp.yaw, p.lockPitch ? 0 : yp.pitch)
+                anchor = Renderer.centeredAnchor(pose, p)
                 smoothed = pose
                 euro.reset(pose)
                 steadyPose = pose
+                steadyMoved = frameStart
+                lockBlend = 0
                 gazeYawAvg = 0
                 following = false
                 if !hasPose { heading.reset(); cameraHeading.reset() }
@@ -1057,8 +1060,8 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
                 }
             case .oneEuro:
                 // Predicting from the filtered pose: extrapolating raw gyro noise amplifies jitter.
-                filtered = p.predictFiltered ? euro.filter(pose, dt: dt).predicted(predictRate, prediction)
-                    : euro.filter(pose.predicted(omega, prediction), dt: dt)
+                filtered = p.predictFiltered ? euro.filter(pose, gyro: omega, dt: dt).predicted(predictRate, prediction)
+                    : euro.filter(pose.predicted(omega, prediction), gyro: omega, dt: dt)
             }
 
             // Steady image: ignore movements under 0.1° (heartbeat, breathing) without ever jumping,
@@ -1077,7 +1080,7 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
 
             if p.autoRecenter { absorbDrift(anchor.inverse * steadyPose, dt) }
             if p.follow { smoothFollow(p, dt) }
-            if p.lookAwayRecenter { lookAway(speed, dt) }
+            if p.lookAwayRecenter { lookAway(speed, p, dt) }
             devTyping = false
             if p.typingDrift, let caret, frameStart - caret.time < 1, caret.panel == 0 {
                 typingPrior(caret, p, dt, aspect: panel.aspect)
@@ -1097,7 +1100,6 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         // Pixel lock: at ~1:1 scale, nudge the zoom to exactly 1:1; when still, snap the screen
         // onto the pixel grid so text is as sharp as on a real monitor (no resampling at all).
         var fixTarget = 1.0
-        var lockMatrix: simd_float4x4?
         if p.pixelLock, let tex = panel.texture {
             let g0 = geometry(p, aspect: panel.aspect, zoom: zoom)
             if g0.radius == 0 {
@@ -1112,19 +1114,16 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         if p.pixelLock, fixTarget != 1, zoomFix == fixTarget, zoom == p.zoom, frameStart - steadyMoved > 0.25, f.motion == 0,
            let tex = panel.texture {
             let g = geometry(p, aspect: panel.aspect, zoom: f.zoom)
-            lockMatrix = pixelLock(vp: viewProjection(head, g, yaw: 0, p), g, texture: (Double(tex.width), Double(tex.height)))
-        }
-        if let lockMatrix {
-            f.lockMatrix = lockMatrix
-            lockBlend = min(lockBlend + dt / 0.25, 1)
+            if let snap = pixelLock(vp: viewProjection(head, g, yaw: 0, p), g, texture: SIMD2(Double(tex.width), Double(tex.height))) {
+                f.lockMatrix = snap.matrix
+                lockBlend = min(lockBlend + dt / 0.25, snap.blend)
+            } else {
+                lockBlend = 0
+            }
         } else {
-            lockBlend = f.motion > 0 ? 0 : max(lockBlend - dt / 0.15, 0)
+            // A stale matrix would hold the screen in its old position as the head turns.
+            lockBlend = 0
         }
-        if lockBlend > 0, lockMatrix == nil {
-            // Fading out without a fresh lock: keep the last one.
-            f.lockMatrix = lastLockMatrix
-        }
-        if let lockMatrix { lastLockMatrix = lockMatrix }
         f.lockBlend = lockBlend
         f.head = head
         f.headBottom = headBottom
@@ -1145,8 +1144,6 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         else if devShown { devShown = false; DispatchQueue.main.async { self.devLayer.isHidden = true; self.devRight.isHidden = true } }
         return f
     }
-
-    private var lastLockMatrix = matrix_identity_float4x4
 
     // MARK: Telemetry
 
@@ -1299,9 +1296,9 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
                 var delta = (biasResidual * 0.3).clamped(lowerBound: SIMD3(repeating: -step), upperBound: SIMD3(repeating: step))
                 // Never move the bias more than 0.15 °/s in total from what the glasses calibrated.
                 delta = (devBiasApplied + delta).clamped(lowerBound: SIMD3(repeating: -total), upperBound: SIMD3(repeating: total)) - devBiasApplied
-                imu.adjustBias(delta)
                 biasResidual -= delta
                 devBiasApplied += delta
+                imu.setReferenceBias(devBiasApplied)
             }
         }
         if p.airPodsScale, trusted, scaleGG.max() > 300 {
@@ -1343,6 +1340,13 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
 
     // MARK: Anchoring
 
+    static func centeredAnchor(_ pose: simd_quatd, _ p: Params) -> simd_quatd {
+        // Pin the screen at the glasses' current roll so it starts level in the wearer's view.
+        guard p.lockRoll else { return pose }
+        let yp = pose.yawPitch
+        return .yawPitch(yp.yaw, p.lockPitch ? 0 : yp.pitch)
+    }
+
     /// Locked axes follow the head: drop them from the head rotation (yaw, then pitch, then roll).
     /// Yaw gain > 1 turns the view further than the head ("neck saver").
     private func viewRotation(_ rel: simd_quatd, _ p: Params) -> simd_quatd {
@@ -1373,19 +1377,19 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         }
         guard following else { return }
         let yp = steadyPose.yawPitch
-        let goal = simd_quatd.yawPitch(yp.yaw, p.lockPitch ? 0 : yp.pitch)
+        let previous = anchor.ypr
+        let goal = simd_quatd.ypr(SIMD3(yp.yaw, p.lockPitch ? previous.y : yp.pitch, previous.z))
         anchor = simd_normalize(simd_slerp(anchor, goal, min(dt / 0.35, 1)))
         if shortestAngle(anchor, goal) < 0.5 * .pi / 180 { following = false }
     }
 
     /// Looked away (> ~35°) for 10 s and now holding still: you've probably moved; recenter there.
-    private func lookAway(_ speed: Double, _ dt: Double) {
+    private func lookAway(_ speed: Double, _ p: Params, _ dt: Double) {
         let rel = (anchor.inverse * steadyPose).yawPitch
         awayTime = abs(rel.yaw) > 0.6 || abs(rel.pitch) > 0.5 ? awayTime + dt : 0
         stillAway = awayTime > 10 && speed < 0.1 ? stillAway + dt : 0
         guard stillAway > 1.5 else { return }
-        let yp = steadyPose.yawPitch
-        anchor = .yawPitch(yp.yaw, yp.pitch)
+        anchor = Renderer.centeredAnchor(steadyPose, p)
         awayTime = 0
         stillAway = 0
         show("Recentered — you were looking elsewhere for a while", seconds: 3)
@@ -1621,6 +1625,7 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         let tint = SIMD4<Float>(Float(p.brightness), Float(p.brightness * (1 - 0.18 * p.warmth)),
                                 Float(p.brightness * (1 - 0.5 * p.warmth)), 1)
         let exact = f.lockBlend >= 1
+        let sharpness = p.motionSharpen ? Renderer.motionSharpness(p.sharpness, motion: f.motion) : p.sharpness
         let main = geometry(p, aspect: panels[0].aspect, zoom: f.zoom)
         for x in eyes {
             enc.setViewport(MTLViewport(originX: x, originY: 0, width: eyeW, height: h, znear: 0, zfar: 1))
@@ -1641,7 +1646,7 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
                 // Bicubic covers up to 1.6 texels per pixel, plain bilinear about 1; beyond, mipmaps.
                 panel.wantsMips = texelsPerPixel > (p.smartFilter ? 1.6 : 1.05)
                 let panelExact = panel.side == 0 && exact
-                var look = Look(sharpness: panelExact ? 0 : Float(p.sharpness * (p.motionSharpen ? 1 - f.motion : 1)),
+                var look = Look(sharpness: Float(sharpness * (1 - locked)),
                                 texelsPerPixel: Float(texelsPerPixel), sharpen: p.sharpenStyle == .rcas ? 0 : 1,
                                 sampling: p.smartFilter ? 1 : 0, tint: tint, exact: panelExact ? 1 : 0)
                 enc.setVertexBytes(&screen, length: MemoryLayout<ScreenUniform>.stride, index: 1)
@@ -1692,10 +1697,26 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         return proj * simd_double4x4(head.inverse * place)
     }
 
-    /// The flat main screen drawn exactly 1:1 at whole-pixel offsets, facing you, centered where the
-    /// perspective screen is. Only when that's close (within ~4% of its height at the corners, i.e.
-    /// looking at it within a few degrees of straight on), since the corners shift by that much.
-    private func pixelLock(vp: simd_double4x4, _ g: Geometry, texture: (w: Double, h: Double)) -> simd_float4x4? {
+    /// Keep some edge contrast during turns and ease between the two strengths.
+    static func motionSharpness(_ strength: Double, motion: Double) -> Double {
+        let t = min(max(motion, 0), 1)
+        return strength * (1 - 0.4 * t * t * (3 - 2 * t))
+    }
+
+    /// Only align corners already within about a pixel of their exact placement. Taper the blend
+    /// near the edge of that range so small pose changes do not flatten or rotate the screen.
+    static func pixelAlignment(_ corners: [SIMD2<Double>], center: SIMD2<Double>, texture: SIMD2<Double>)
+        -> (origin: SIMD2<Double>, blend: Double)? {
+        guard corners.count == 4 else { return nil }
+        let origin = SIMD2((center.x - texture.x / 2).rounded(), (center.y - texture.y / 2).rounded())
+        let targets = [origin, origin + SIMD2(texture.x, 0), origin + SIMD2(0, texture.y), origin + texture]
+        let deviation = zip(corners, targets).map { simd_length($0 - $1) }.max() ?? .infinity
+        let blend = min(1, (1.25 - deviation) / 0.5)
+        return blend > 0 ? (origin, blend) : nil
+    }
+
+    private func pixelLock(vp: simd_double4x4, _ g: Geometry, texture: SIMD2<Double>)
+        -> (matrix: simd_float4x4, blend: Double)? {
         let (ew, eh) = eyeSize
         func pixel(_ x: Double, _ y: Double) -> SIMD2<Double>? {
             let c = vp * SIMD4(x, y, -g.distance, 1)
@@ -1706,14 +1727,12 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         guard let tl = pixel(-W / 2, H / 2), let tr = pixel(W / 2, H / 2),
               let bl = pixel(-W / 2, -H / 2), let br = pixel(W / 2, -H / 2) else { return nil }
         let center = (tl + tr + bl + br) / 4
-        let left = (center.x - texture.w / 2).rounded(), top = (center.y - texture.h / 2).rounded()
-        let target = [SIMD2(left, top), SIMD2(left + texture.w, top), SIMD2(left, top + texture.h), SIMD2(left + texture.w, top + texture.h)]
-        let deviation = zip([tl, tr, bl, br], target).map { simd_length($0 - $1) }.max() ?? .infinity
-        guard deviation < max(6, 0.04 * texture.h) else { return nil }
-        let a = 2 * texture.w / (W * ew), b = 2 * (left + texture.w / 2) / ew - 1
-        let c = 2 * texture.h / (H * eh), e = 1 - 2 * (top + texture.h / 2) / eh
-        return simd_float4x4(columns: (SIMD4(Float(a), 0, 0, 0), SIMD4(0, Float(c), 0, 0), SIMD4(0, 0, 0, 0),
-                                       SIMD4(Float(b), Float(e), 0.5, 1)))
+        guard let snap = Renderer.pixelAlignment([tl, tr, bl, br], center: center, texture: texture) else { return nil }
+        let a = 2 * texture.x / (W * ew), b = 2 * (snap.origin.x + texture.x / 2) / ew - 1
+        let c = 2 * texture.y / (H * eh), e = 1 - 2 * (snap.origin.y + texture.y / 2) / eh
+        let matrix = simd_float4x4(columns: (SIMD4(Float(a), 0, 0, 0), SIMD4(0, Float(c), 0, 0), SIMD4(0, 0, 0, 0),
+                                             SIMD4(Float(b), Float(e), 0.5, 1)))
+        return (matrix, snap.blend)
     }
 }
 
