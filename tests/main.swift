@@ -336,7 +336,235 @@ do {
     let atRest = Renderer.motionSharpness(0.8, motion: 0)
     let slow = Renderer.motionSharpness(0.8, motion: 0.5)
     let fast = Renderer.motionSharpness(0.8, motion: 1)
-    check(atRest > slow && slow > fast && fast > 0.45, "sharpness eases down through turns without switching off")
+    check(atRest > slow && slow > fast && fast >= 0.8 * atRest, "sharpness eases down through turns and retains edge contrast")
+}
+
+// Steady Follow must stabilize real small rotations, including those below the old 0.1° hold.
+// Reconstruct the screen's world orientation from the head pose and rendered compensation.
+do {
+    var worstRatio = 0.0
+    for hz in [60.0, 90, 120] {
+        let dt = 1 / hz
+        for axis in [SIMD3<Double>(1, 0, 0), SIMD3(0, 1, 0), SIMD3(0, 0, 1)] {
+            for frequency in [2.0, 8, 12] {
+                var follow = SteadyFollow()
+                let amplitude = 0.08 * deg
+                let cycle = 2 * Double.pi * frequency
+                _ = follow.update(.identity, gyro: axis * amplitude * cycle, dt: dt)
+                var inputEnergy = 0.0, outputEnergy = 0.0
+                for i in 1...Int(4 * hz) {
+                    let time = Double(i) * dt
+                    let angle = amplitude * sin(cycle * time)
+                    let pose = simd_quatd(angle: angle, axis: axis)
+                    let result = follow.update(pose, gyro: axis * amplitude * cycle * cos(cycle * time), dt: dt)
+                    let compensation = result.anchor.inverse * result.pose
+                    let worldScreen = pose * compensation.inverse
+                    if time > 1 {
+                        inputEnergy += angle * angle
+                        outputEnergy += pow(shortestAngle(.identity, worldScreen), 2)
+                    }
+                }
+                worstRatio = max(worstRatio, sqrt(outputEnergy / inputEnergy))
+            }
+        }
+    }
+    check(worstRatio < 0.23, String(format: "Steady Follow reduces simulated 2–12 Hz rotational shake by at least %.1f%% at 60/90/120 Hz", (1 - worstRatio) * 100))
+}
+
+// A deliberate turn settles gently, including a small turn that never crosses a dead zone.
+do {
+    var worstEndError = 0.0, worstOvershoot = 0.0, firstFrameFraction = 0.0
+    for hz in [60.0, 90, 120] {
+        for angle in [0.05, 3, 30] {
+            var follow = SteadyFollow()
+            _ = follow.update(.identity, gyro: .zero, dt: 1 / hz)
+            let target = simd_quatd(angle: angle * deg, axis: SIMD3(0, 1, 0))
+            var previous = 0.0
+            for i in 1...Int(3 * hz) {
+                let result = follow.update(target, gyro: .zero, dt: 1 / hz)
+                let yaw = result.anchor.yawPitch.yaw / deg
+                worstOvershoot = max(worstOvershoot, yaw - angle, previous - yaw)
+                previous = yaw
+                if i == 1 { firstFrameFraction = max(firstFrameFraction, yaw / angle) }
+                if i == Int(3 * hz) { worstEndError = max(worstEndError, shortestAngle(result.anchor, target) / deg) }
+            }
+        }
+    }
+    check(worstEndError < 0.01 && worstOvershoot < 1e-6 && firstFrameFraction < 0.03,
+          String(format: "Steady Follow eases into turns and settles without overshoot (error %.5f°)", worstEndError))
+}
+
+// Track a 90°/s turn, stop, then reverse. Include irregular frame intervals and high head pitch.
+do {
+    var maxLag = 0.0, maxEndpointError = 0.0
+    for hz in [60.0, 90, 120] {
+        var follow = SteadyFollow()
+        let base = simd_quatd.ypr(SIMD3(175, 80, 35) * deg)
+        var pose = base
+        _ = follow.update(pose, gyro: .zero, dt: 1 / hz)
+        var time = 0.0
+        for i in 1...Int(6 * hz) {
+            let dt = (i % 2 == 0 ? 1.2 : 0.8) / hz
+            time += dt
+            let rate = time < 1 ? 90.0 : time < 3 ? 0 : time < 4 ? -90.0 : 0
+            let gyro = SIMD3(0, rate * deg, 0)
+            pose = pose.extrapolated(gyro, dt)
+            let result = follow.update(pose, gyro: gyro, dt: dt)
+            maxLag = max(maxLag, shortestAngle(result.anchor, pose) / deg)
+            if i == Int(6 * hz) { maxEndpointError = max(maxEndpointError, shortestAngle(result.anchor, pose) / deg) }
+        }
+    }
+    check(maxLag < 10 && maxEndpointError < 0.02,
+          String(format: "Steady Follow handles turns, reversals and looking upward (lag %.2f°, final error %.4f°)", maxLag, maxEndpointError))
+}
+
+do {
+    var follow = SteadyFollow()
+    let original = simd_quatd.ypr(SIMD3(179, 10, 4) * deg)
+    _ = follow.update(original, gyro: .zero, dt: 1 / 120)
+    let target = simd_quatd.ypr(SIMD3(-179, 10, 4) * deg)
+    var result = (anchor: original, pose: original)
+    var maxTravel = 0.0
+    for i in 0..<360 {
+        let input = i % 2 == 0 ? target : simd_quatd(vector: -target.vector)
+        result = follow.update(input, gyro: .zero, dt: 1 / 120)
+        maxTravel = max(maxTravel, shortestAngle(original, result.anchor) / deg)
+    }
+    check(maxTravel < 2.01 && shortestAngle(result.anchor, target) < 0.001 * deg,
+          "Steady Follow crosses ±180° and quaternion sign changes without a long spin")
+
+    let recentered = simd_quatd.ypr(SIMD3(-70, 60, -25) * deg)
+    result = follow.update(recentered, gyro: .zero, dt: 1 / 120, reset: true)
+    check(shortestAngle(result.anchor, recentered) < 1e-8 && shortestAngle(result.pose, recentered) < 1e-8,
+          "Steady Follow recenter clears stored motion immediately")
+    result = follow.update(original, gyro: .zero, dt: 5)
+    check(shortestAngle(result.anchor, original) < 1e-8 && shortestAngle(result.pose, original) < 1e-8,
+          "Steady Follow resumes after a tracking gap with a fresh anchor")
+}
+
+// Include the predicted pose and the later bottom scanline in the stabilization check.
+do {
+    var worstRatio = 0.0
+    for hz in [60.0, 90, 120] {
+        let dt = 1 / hz
+        let prediction = 0.010 + 0.45 * dt
+        for frequency in [2.0, 8] {
+            let cycle = 2 * Double.pi * frequency
+            let amplitude = 0.08 * deg
+            var follow = SteadyFollow()
+            _ = follow.update(.identity, gyro: SIMD3(0, amplitude * cycle, 0), dt: dt)
+            var inputEnergy = [0.0, 0.0], outputEnergy = [0.0, 0.0]
+            for i in 1...Int(4 * hz) {
+                let time = Double(i) * dt
+                let pose = simd_quatd(angle: amplitude * sin(cycle * time), axis: SIMD3(0, 1, 0))
+                let gyro = SIMD3(0, amplitude * cycle * cos(cycle * time), 0)
+                let result = follow.update(pose, gyro: gyro, dt: dt)
+                for row in 0...1 {
+                    let scanout = Double(row) * 0.007
+                    let predicted = result.pose.predicted(gyro, prediction).extrapolated(gyro, scanout)
+                    let actualAngle = amplitude * sin(cycle * (time + prediction + scanout))
+                    let actual = simd_quatd(angle: actualAngle, axis: SIMD3(0, 1, 0))
+                    let worldScreen = actual * (result.anchor.inverse * predicted).inverse
+                    if time > 1 {
+                        inputEnergy[row] += actualAngle * actualAngle
+                        outputEnergy[row] += pow(shortestAngle(.identity, worldScreen), 2)
+                    }
+                }
+            }
+            for row in 0...1 { worstRatio = max(worstRatio, sqrt(outputEnergy[row] / inputEnergy[row])) }
+        }
+    }
+    check(worstRatio < 0.8, String(format: "Steady Follow reduces 2–8 Hz shake including predicted display latency and scanout (worst residual %.1f%%)", worstRatio * 100))
+}
+
+do {
+    var follow = SteadyFollow()
+    _ = follow.update(.identity, gyro: .zero, dt: 1 / 60)
+    var maxRoll = 0.0
+    for i in 0..<180 {
+        let pose = simd_quatd(angle: (i < 2 ? 0.8 : 0) * deg, axis: SIMD3(0, 0, 1))
+        let result = follow.update(pose, gyro: .zero, dt: 1 / 60)
+        maxRoll = max(maxRoll, shortestAngle(result.anchor, result.pose) / deg)
+    }
+    check(maxRoll < 0.25, String(format: "Steady Follow softens a brief false tilt without gyro motion (%.3f° from 0.8°)", maxRoll))
+
+    var maximumOffset = 0.0
+    let driftRate = SIMD3(0, 0.2 * deg, 0)
+    _ = follow.update(.identity, gyro: driftRate, dt: 1 / 120, reset: true)
+    for i in 1...7200 {
+        let pose = simd_quatd(angle: Double(i) / 120 * driftRate.y, axis: SIMD3(0, 1, 0))
+        let result = follow.update(pose, gyro: driftRate, dt: 1 / 120)
+        maximumOffset = max(maximumOffset, shortestAngle(result.anchor, result.pose) / deg)
+    }
+    check(maximumOffset < 0.1, String(format: "slow sensor drift stays bounded in Steady Follow over one minute (%.3f°)", maximumOffset))
+}
+
+// Presets persist through the normal settings model, including older installs with no style key.
+do {
+    let domain = "local.rayneopin.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
+    let settings = Settings(defaults: defaults)
+    settings.autoRecenter = true
+    settings.setFlag("lookAwayRecenter", true)
+    settings.setFlag("typingDrift", true)
+    settings.setFlag("follow", true)
+    settings.lockPitch = true
+    settings.lockRoll = true
+    check(settings.followStyle == .smooth && settings.currentPreset == .fixedViewHeight,
+          "existing follow settings retain their behavior without a follow-style key")
+    settings.applyPreset(.steadyFollow)
+    var params = Renderer.Params()
+    Settings(defaults: defaults).apply(to: &params)
+    check(params.isSteadyFollow && !params.lockYaw && !params.lockPitch && !params.lockRoll && params.yawGain == 1
+          && settings.currentPreset == .steadyFollow, "Steady Follow persists and enables compensation on all three axes")
+    settings.setFlag("follow", false)
+    settings.apply(to: &params)
+    check(!params.isSteadyFollow, "turning Follow off disables Steady Follow")
+    settings.applyPreset(.pinned)
+    settings.apply(to: &params)
+    check(!params.follow && !params.isSteadyFollow && settings.currentPreset == .pinned
+          && params.compensatesMotion && !params.autoRecenter && !params.lookAwayRecenter && !params.typingDrift,
+          "Pinned compensates head motion and holds the anchor even with saved automatic recentering options")
+    settings.applyPreset(.fixedViewHeight)
+    settings.apply(to: &params)
+    check(params.follow && params.followStyle == .smooth && params.lockPitch && params.lockRoll,
+          "Fixed View Height selects its original smooth follow behavior")
+    check(params.autoRecenter && params.lookAwayRecenter && params.typingDrift,
+          "returning to Smooth Follow restores the user's saved recentering options")
+}
+
+// Small head movements and sustained turns should both be compensated at the display time.
+do {
+    var worstRMS = 0.0
+    for hz in [60.0, 120] {
+        let dt = 1 / hz
+        let prediction = 0.010 + 0.45 * dt
+        let axis = SIMD3<Double>(0, 1, 0)
+        func angle(_ t: Double) -> Double {
+            (10 * sin(2.8 * t) + 0.18 * sin(5 * t) + 0.055 * sin(31 * t)) * deg
+        }
+        func rate(_ t: Double) -> SIMD3<Double> {
+            let turn = 28.0 * cos(2.8 * t)
+            let smallMotion = 0.90 * cos(5 * t) + 1.705 * cos(31 * t)
+            return axis * ((turn + smallMotion) * deg)
+        }
+        var motion = MotionCompensation()
+        _ = motion.update(.identity, gyro: rate(0), dt: dt)
+        var error = 0.0
+        let count = Int(4 * hz)
+        for i in 1...count {
+            let t = Double(i) * dt
+            let pose = simd_quatd(angle: angle(t), axis: axis)
+            let gyro = rate(t)
+            let tracked = motion.update(pose, gyro: gyro, dt: dt).pose
+            let predicted = tracked.predicted(gyro, prediction)
+            let truth = simd_quatd(angle: angle(t + prediction), axis: axis)
+            error += pow(shortestAngle(truth, predicted) / deg, 2)
+        }
+        worstRMS = max(worstRMS, sqrt(error / Double(count)))
+    }
+    check(worstRMS < 0.05, String(format: "Pinned tracks small motion and sustained turns with %.3f° RMS pose error", worstRMS))
 }
 
 print(failures == 0 ? "All tests passed" : "\(failures) test(s) failed")

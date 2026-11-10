@@ -14,7 +14,9 @@ import simd
 // MARK: - Settings
 
 final class Settings {
-    private let d = UserDefaults.standard
+    private let d: UserDefaults
+
+    init(defaults: UserDefaults = .standard) { d = defaults }
 
     private func bool(_ key: String, _ fallback: Bool) -> Bool { d.object(forKey: key) as? Bool ?? fallback }
     private func double(_ key: String, _ fallback: Double) -> Double { d.object(forKey: key) as? Double ?? fallback }
@@ -80,6 +82,7 @@ final class Settings {
         "pacing": FramePacing.metalLink.rawValue, "fusion": Fusion.Mode.complementary.rawValue,
         "warmth": "0", "brightness": "1", "yawGain": "1", "followDeadzone": "20", "predictionTrim": "0",
         "sideScreens": "off",
+        "followStyle": FollowStyle.smooth.rawValue,
     ]
 
     func choice(_ key: String) -> String { d.string(forKey: key) ?? Settings.choiceDefaults[key] ?? "" }
@@ -102,6 +105,29 @@ final class Settings {
     var fusionMode: Fusion.Mode { Fusion.Mode(rawValue: choice("fusion")) ?? .complementary }
     var pacing: FramePacing { FramePacing(rawValue: choice("pacing")) ?? .metalLink }
     var sideScreens: String { choice("sideScreens") }
+    var followStyle: FollowStyle { FollowStyle(rawValue: choice("followStyle")) ?? .smooth }
+    var isSteadyFollow: Bool { flag("follow") && followStyle == .steady }
+    var allowsAutomaticAnchoring: Bool { currentPreset != .pinned && !isSteadyFollow }
+    var compensatesMotion: Bool { isSteadyFollow || (steady && currentPreset == .pinned) }
+
+    var currentPreset: ScreenPreset? {
+        let follow = flag("follow")
+        if !lockYaw, !lockPitch, !lockRoll {
+            if !follow { return .pinned }
+            if followStyle == .steady { return .steadyFollow }
+        }
+        if follow, followStyle == .smooth, !lockYaw, lockPitch, lockRoll { return .fixedViewHeight }
+        return nil
+    }
+
+    func applyPreset(_ preset: ScreenPreset) {
+        setFlag("follow", preset != .pinned)
+        setChoice("followStyle", preset == .steadyFollow ? FollowStyle.steady.rawValue : FollowStyle.smooth.rawValue)
+        lockYaw = false
+        lockPitch = preset == .fixedViewHeight
+        lockRoll = preset == .fixedViewHeight
+        if preset == .steadyFollow { setChoice("yawGain", "1") }
+    }
 
     var gyroBias: SIMD3<Double>? {
         get { (d.array(forKey: "gyroBias") as? [Double]).flatMap { $0.count == 3 ? SIMD3($0[0], $0[1], $0[2]) : nil } }
@@ -114,7 +140,8 @@ final class Settings {
         p.lockYaw = lockYaw
         p.lockPitch = lockPitch
         p.lockRoll = lockRoll
-        p.autoRecenter = autoRecenter
+        let canAdjustAnchor = allowsAutomaticAnchoring
+        p.autoRecenter = canAdjustAnchor && autoRecenter
         p.steady = steady
         p.tracking = tracking
         p.developer = developer
@@ -127,8 +154,9 @@ final class Settings {
         p.warmth = number("warmth")
         p.brightness = number("brightness")
         p.follow = flag("follow")
+        p.followStyle = followStyle
         p.followDeadzone = number("followDeadzone") * .pi / 180
-        p.lookAwayRecenter = flag("lookAwayRecenter")
+        p.lookAwayRecenter = canAdjustAnchor && flag("lookAwayRecenter")
         p.screenPitch = screenPitch * .pi / 180
         p.yawGain = number("yawGain")
         p.smoothing = SmoothingMode(rawValue: choice("smoothing")) ?? .oneEuro
@@ -138,7 +166,7 @@ final class Settings {
         p.airPodsBias = flag("airPodsBias")
         p.airPodsScale = flag("airPodsScale")
         p.cameraDrift = flag("cameraDrift")
-        p.typingDrift = flag("typingDrift")
+        p.typingDrift = canAdjustAnchor && flag("typingDrift")
         p.metalHUD = flag("metalHUD")
         p.telemetry = recordDiagnostics
     }
@@ -169,6 +197,12 @@ func installHotKeys(_ keys: [(Int, () -> Void)]) {
 }
 
 // MARK: - App
+
+enum ScreenPreset: String {
+    case pinned = "Pinned"
+    case steadyFollow = "Steady Follow"
+    case fixedViewHeight = "Fixed View Height"
+}
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let settings = Settings()
@@ -249,12 +283,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             (kVK_ANSI_K, { [weak self] in self?.fov(-1) }),
             (kVK_ANSI_D, { [weak self] in self?.toggleDeveloper() }),
             (kVK_ANSI_Q, { AppDelegate.quit() }),
-            (kVK_ANSI_1, { [weak self] in self?.applyPreset("desk") }),
-            (kVK_ANSI_2, { [weak self] in self?.applyPreset("sofa") }),
-            (kVK_ANSI_3, { [weak self] in self?.applyPreset("lying") }),
+            (kVK_ANSI_1, { [weak self] in self?.presetPinned() }),
+            (kVK_ANSI_2, { [weak self] in self?.presetSteadyFollow() }),
+            (kVK_ANSI_3, { [weak self] in self?.presetFixedViewHeight() }),
             (kVK_UpArrow, { [weak self] in self?.height(2) }),
             (kVK_DownArrow, { [weak self] in self?.height(-2) }),
-            (kVK_ANSI_F, { [weak self] in self?.flip("follow", "Smooth Follow") }),
+            (kVK_ANSI_F, { [weak self] in
+                guard let self else { return }
+                self.flip("follow", self.settings.followStyle.title)
+            }),
             (kVK_ANSI_G, { [weak self] in self?.calibrateYawScale() }),
         ])
         // A fullscreen app on another Space can freeze the capture; re-applying its filter fixes it.
@@ -493,7 +530,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The caret's position on the pinned screen, and when it last moved (= you're typing).
     func pollCaret() {
-        guard settings.flag("typingDrift"), !wasAsleep, let renderer, !caretBusy, case .display(let id)? = capture.source else { return }
+        guard settings.flag("typingDrift"), settings.allowsAutomaticAnchoring, !wasAsleep,
+              let renderer, !caretBusy, case .display(let id)? = capture.source else { return }
         caretBusy = true
         caretQueue.async { [weak self] in
             let rect = Caret.rect()
@@ -740,9 +778,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Recenter", #selector(recenter), key: "r"))
         menu.addItem(toggle("Pause Tracking", #selector(togglePause), key: "t") { [weak self] in self?.renderer?.currentParams.paused == true })
         let presets = NSMenu()
-        presets.addItem(toggle("Desk", #selector(presetDesk), key: "1") { [weak self] in self?.currentPreset == "desk" })
-        presets.addItem(toggle("Sofa", #selector(presetSofa), key: "2") { [weak self] in self?.currentPreset == "sofa" })
-        presets.addItem(toggle("Lying Down", #selector(presetLying), key: "3") { [weak self] in self?.currentPreset == "lying" })
+        presets.addItem(toggle(ScreenPreset.pinned.rawValue, #selector(presetPinned), key: "1") { [weak self] in self?.settings.currentPreset == .pinned })
+        presets.addItem(toggle(ScreenPreset.steadyFollow.rawValue, #selector(presetSteadyFollow), key: "2") { [weak self] in self?.settings.currentPreset == .steadyFollow })
+        presets.addItem(toggle(ScreenPreset.fixedViewHeight.rawValue, #selector(presetFixedViewHeight), key: "3") { [weak self] in self?.settings.currentPreset == .fixedViewHeight })
         menu.addItem(submenu("Preset", presets))
         let zoomMenu = NSMenu()
         zoomMenu.addItem(item("Zoom In", #selector(zoomIn), key: "i"))
@@ -763,15 +801,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// First line of the menu: which build runs, and whether the glasses are there.
     let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-
-    /// Which preset the current settings match, if any.
-    var currentPreset: String? {
-        let follow = settings.flag("follow")
-        if !follow, !settings.lockYaw, !settings.lockPitch, !settings.lockRoll { return "desk" }
-        if follow, !settings.lockYaw, !settings.lockPitch, settings.lockRoll { return "sofa" }
-        if follow, !settings.lockYaw, settings.lockPitch, settings.lockRoll { return "lying" }
-        return nil
-    }
 
     @objc func quitApp() { AppDelegate.quit() }
 
@@ -858,6 +887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let old = settings.choice(key)
         settings.setChoice(key, value)
         applyExtras()
+        if key == "followStyle", old != value { renderer?.recenter() }
         if key == "pacing", old != value { rebuildRenderer() }
         if key == "sideScreens" {
             if value != "off", settings.sourceKind != "virtual" {
@@ -884,8 +914,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             face = nil
         }
         renderer?.setFaceTracker(face)
-        if !settings.flag("typingDrift") { renderer?.setCaret(nil) }
-        if settings.flag("typingDrift"), !AXIsProcessTrusted() {
+        let typingHint = settings.allowsAutomaticAnchoring && settings.flag("typingDrift")
+        if !typingHint { renderer?.setCaret(nil) }
+        if typingHint, !AXIsProcessTrusted() {
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
         }
@@ -965,23 +996,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderer?.show("Crisp Retina: the desktop is drawn at 2×", seconds: 3, icon: "display", tone: .success)
     }
 
-    @objc func presetDesk() { applyPreset("desk") }
-    @objc func presetSofa() { applyPreset("sofa") }
-    @objc func presetLying() { applyPreset("lying") }
+    @objc func presetPinned() { applyPreset(.pinned) }
+    @objc func presetSteadyFollow() { applyPreset(.steadyFollow) }
+    @objc func presetFixedViewHeight() { applyPreset(.fixedViewHeight) }
 
-    /// Desk: fixed in space. Sofa: follows you past a dead zone, no tilt. Lying down: also level
-    /// (pitch follows your head), so it stays in view whatever angle you lie at.
-    func applyPreset(_ name: String) {
-        let follow = name != "desk"
-        settings.setFlag("follow", follow)
-        settings.lockYaw = false
-        settings.lockPitch = name == "lying"
-        settings.lockRoll = name != "desk"
+    private func applyPreset(_ preset: ScreenPreset) {
+        settings.applyPreset(preset)
         applyExtras()
         renderer?.recenter()
-        renderer?.showCard(OverlayState(tone: .success, icon: "pin.fill", title: ["desk": "Desk", "sofa": "Sofa", "lying": "Lying down"][name] ?? name,
-                                        message: ["desk": "The screen stays fixed in space.", "sofa": "The screen follows you, kept level.",
-                                                  "lying": "The screen follows you and stays level at any angle."][name]), seconds: 2)
+        let message: String
+        switch preset {
+        case .pinned: message = "The screen stays fixed in space."
+        case .steadyFollow: message = "The screen softens small shakes and gently follows your turns."
+        case .fixedViewHeight: message = "The screen keeps its height in your view as you look up or down."
+        }
+        renderer?.showCard(OverlayState(tone: .success, icon: "pin.fill", title: preset.rawValue, message: message), seconds: 2)
     }
 
     @objc func heightUp() { height(2) }

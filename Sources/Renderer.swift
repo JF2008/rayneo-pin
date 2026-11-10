@@ -37,6 +37,12 @@ enum SmoothingMode: String, CaseIterable {
     }
 }
 
+enum FollowStyle: String, CaseIterable {
+    case smooth, steady
+
+    var title: String { self == .steady ? "Steady Follow" : "Smooth Follow" }
+}
+
 enum SharpenStyle: String, CaseIterable {
     case rcas, unsharp
 
@@ -99,6 +105,57 @@ func shortestAngle(_ a: simd_quatd, _ b: simd_quatd) -> Double {
     return min(d, 2 * .pi - d)
 }
 
+/// Track small rotations promptly while smoothing corrections from the fused pose.
+struct MotionCompensation {
+    private var tracked: simd_quatd?
+    private var previousGyro = SIMD3<Double>.zero
+
+    mutating func update(_ pose: simd_quatd, gyro: SIMD3<Double>, dt: Double, reset: Bool = false)
+        -> (pose: simd_quatd, didReset: Bool) {
+        guard let previous = tracked, !reset, dt > 0, dt <= 0.25 else {
+            tracked = pose
+            previousGyro = gyro
+            return (pose, true)
+        }
+
+        let integrated = previous.extrapolated((previousGyro + gyro) * 0.5, dt)
+        let current = simd_normalize(simd_slerp(integrated, pose, -expm1(-dt / 0.10)))
+        tracked = current
+        previousGyro = gyro
+        return (current, false)
+    }
+}
+
+/// Compensate head motion while the screen's anchor eases toward sustained turns.
+struct SteadyFollow {
+    private var motion = MotionCompensation()
+    private var guide = simd_quatd.identity
+    private var anchor = simd_quatd.identity
+
+    mutating func update(_ pose: simd_quatd, gyro: SIMD3<Double>, dt: Double, reset: Bool = false)
+        -> (anchor: simd_quatd, pose: simd_quatd) {
+        let (current, didReset) = motion.update(pose, gyro: gyro, dt: dt, reset: reset)
+        if didReset {
+            guide = current
+            anchor = current
+            return (current, current)
+        }
+
+        // Two damped stages suppress vibration and ease starts and stops. Increase the response
+        // with angular lag so deliberate turns catch up without a dead zone or a snapping limit.
+        let lag = shortestAngle(anchor, current) / (3 * .pi / 180)
+        let tau = max(0.02, 0.18 / (1 + lag * lag))
+        let h = dt / tau
+        let decay = exp(-h)
+        let alpha = -expm1(-h)
+        // Exact cascaded-filter weights for a held target, independent of display refresh rate.
+        let target = simd_slerp(guide, current, 1 - h * decay / alpha)
+        anchor = simd_normalize(simd_slerp(anchor, target, alpha))
+        guide = simd_normalize(simd_slerp(guide, current, alpha))
+        return (anchor, current)
+    }
+}
+
 /// Where the text caret is on a pinned screen (fractions of it), from the Accessibility API.
 struct CaretPoint { var x: Double; var y: Double; var panel: Int; var time: Double }
 
@@ -125,6 +182,9 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         var brightness = 1.0
         // Anchoring
         var follow = false // Smooth Follow: the screen glides back in front of you
+        var followStyle = FollowStyle.smooth
+        var isSteadyFollow: Bool { follow && followStyle == .steady }
+        var compensatesMotion: Bool { isSteadyFollow || (steady && !follow && !lockYaw && !lockPitch && !lockRoll) }
         var followDeadzone = 20.0 * .pi / 180
         var lookAwayRecenter = false
         var screenPitch = 0.0 // rad, raises/lowers the screen
@@ -208,6 +268,8 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
     private var anchor = simd_quatd.identity
     private var smoothed = simd_quatd.identity
     private var euro = OneEuroQuat()
+    private var pinnedMotion = MotionCompensation()
+    private var steadyFollow = SteadyFollow()
     private var omegaLP = SIMD3<Double>.zero
     private var steadyPose = simd_quatd.identity
     private var steadyMoved = 0.0 // when steadyPose last changed
@@ -246,6 +308,8 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
     private var devTyping = false
     // Anchoring
     private var following = false
+    private var wasSteadyFollow = false
+    private var wasCompensatingMotion = false
     private var awayTime = 0.0
     private var stillAway = 0.0
     private var hasPose = false
@@ -1031,42 +1095,59 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
             let predictRate = simd_length(omega) < simd_length(omegaLP) ? omega : omegaLP
             if recenterNow, p.telemetry { Telemetry.shared.event("recenter", time: frameStart) }
             if recenterNow { calibration.restartSweeps() } // the guided turn starts again from here
-            if recenterNow || !hasPose {
+            let resetPose = recenterNow || !hasPose || p.isSteadyFollow != wasSteadyFollow
+            wasSteadyFollow = p.isSteadyFollow
+            let resetFilter = resetPose || p.compensatesMotion != wasCompensatingMotion
+            wasCompensatingMotion = p.compensatesMotion
+            if resetPose {
                 anchor = Renderer.centeredAnchor(pose, p)
-                smoothed = pose
-                euro.reset(pose)
-                steadyPose = pose
-                steadyMoved = frameStart
-                lockBlend = 0
                 gazeYawAvg = 0
                 following = false
                 if !hasPose { heading.reset(); cameraHeading.reset() }
                 hasPose = true
             }
+            if resetFilter {
+                smoothed = pose
+                euro.reset(pose)
+                steadyPose = pose
+                steadyMoved = frameStart
+                lockBlend = 0
+            }
             let t = min(max((speed - 0.02) / 0.3, 0), 1)
             f.motion = t
             var filtered: simd_quatd
-            switch p.smoothing {
-            case .classic:
-                // Heavy damping when still (no shimmering text), none while turning (no lag).
-                let still = min(dt / 0.25, 1)
-                if p.predictFiltered {
-                    smoothed = simd_slerp(smoothed, pose, still + (1 - still) * t)
-                    filtered = smoothed.predicted(predictRate, prediction)
-                } else {
-                    // Late-latched pose: sampled right before drawing, extrapolated over the display latency.
-                    smoothed = simd_slerp(smoothed, pose.predicted(omega, prediction), still + (1 - still) * t)
-                    filtered = smoothed
+            if p.isSteadyFollow {
+                let result = steadyFollow.update(pose, gyro: omega, dt: lastDt, reset: resetFilter)
+                anchor = result.anchor
+                filtered = result.pose.predicted(omega, prediction)
+            } else if p.compensatesMotion {
+                let result = pinnedMotion.update(pose, gyro: omega, dt: lastDt, reset: resetFilter)
+                filtered = result.pose.predicted(omega, prediction)
+            } else {
+                switch p.smoothing {
+                case .classic:
+                    // Heavy damping when still (no shimmering text), none while turning (no lag).
+                    let still = min(dt / 0.25, 1)
+                    if p.predictFiltered {
+                        smoothed = simd_slerp(smoothed, pose, still + (1 - still) * t)
+                        filtered = smoothed.predicted(predictRate, prediction)
+                    } else {
+                        // Late-latched pose: sampled right before drawing, extrapolated over the display latency.
+                        smoothed = simd_slerp(smoothed, pose.predicted(omega, prediction), still + (1 - still) * t)
+                        filtered = smoothed
+                    }
+                case .oneEuro:
+                    // Predicting from the filtered pose: extrapolating raw gyro noise amplifies jitter.
+                    filtered = p.predictFiltered ? euro.filter(pose, gyro: omega, dt: dt).predicted(predictRate, prediction)
+                        : euro.filter(pose.predicted(omega, prediction), gyro: omega, dt: dt)
                 }
-            case .oneEuro:
-                // Predicting from the filtered pose: extrapolating raw gyro noise amplifies jitter.
-                filtered = p.predictFiltered ? euro.filter(pose, gyro: omega, dt: dt).predicted(predictRate, prediction)
-                    : euro.filter(pose.predicted(omega, prediction), gyro: omega, dt: dt)
             }
 
-            // Steady image: ignore movements under 0.1° (heartbeat, breathing) without ever jumping,
-            // by only following once the pose leaves that radius.
-            if p.steady {
+            if p.compensatesMotion {
+                if f.motion > 0 { steadyMoved = frameStart }
+                steadyPose = filtered
+            } else if p.steady {
+                // Hold tiny movements within a 0.1° radius in the other modes.
                 let delta = shortestAngle(steadyPose, filtered)
                 let radius = 0.1 * .pi / 180
                 if delta > radius {
@@ -1078,17 +1159,20 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
                 steadyPose = filtered
             }
 
-            if p.autoRecenter { absorbDrift(anchor.inverse * steadyPose, dt) }
-            if p.follow { smoothFollow(p, dt) }
-            if p.lookAwayRecenter { lookAway(speed, p, dt) }
             devTyping = false
-            if p.typingDrift, let caret, frameStart - caret.time < 1, caret.panel == 0 {
-                typingPrior(caret, p, dt, aspect: panel.aspect)
+            if !p.isSteadyFollow {
+                if p.autoRecenter { absorbDrift(anchor.inverse * steadyPose, dt) }
+                if p.follow { smoothFollow(p, dt) }
+                if p.lookAwayRecenter { lookAway(speed, p, dt) }
+                if p.typingDrift, let caret, frameStart - caret.time < 1, caret.panel == 0 {
+                    typingPrior(caret, p, dt, aspect: panel.aspect)
+                }
             }
             head = viewRotation(anchor.inverse * steadyPose, p)
             // The bottom row lights up ~7 ms after the top one (XRLinuxDriver's RayNeo scanline value);
             // only while moving, so still images stay perfectly still.
-            headBottom = viewRotation(anchor.inverse * steadyPose.extrapolated(omega, 0.007 * t), p)
+            let scanout = 0.007 * (p.compensatesMotion ? 1 : t)
+            headBottom = viewRotation(anchor.inverse * steadyPose.extrapolated(omega, scanout), p)
             devSteadyDelta = shortestAngle(steadyPose, filtered)
         } else if pose == nil {
             hasPose = false
@@ -1111,7 +1195,7 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         zoomFix += (fixTarget - zoomFix) * min(dt / 0.3, 1)
         if abs(zoomFix - fixTarget) < 1e-5 { zoomFix = fixTarget }
         f.zoom = zoom * zoomFix
-        if p.pixelLock, fixTarget != 1, zoomFix == fixTarget, zoom == p.zoom, frameStart - steadyMoved > 0.25, f.motion == 0,
+        if p.pixelLock, !p.isSteadyFollow, fixTarget != 1, zoomFix == fixTarget, zoom == p.zoom, frameStart - steadyMoved > 0.25, f.motion == 0,
            let tex = panel.texture {
             let g = geometry(p, aspect: panel.aspect, zoom: f.zoom)
             if let snap = pixelLock(vp: viewProjection(head, g, yaw: 0, p), g, texture: SIMD2(Double(tex.width), Double(tex.height))) {
@@ -1369,7 +1453,7 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
     }
 
     /// Smooth Follow (VITURE SpaceWalker, Breezy): inside a dead zone the screen stays put; look
-    /// past it and the screen glides back in front of you, then stays again. Hides drift on a sofa.
+    /// past it and the screen glides back in front of you, then stays again.
     private func smoothFollow(_ p: Params, _ dt: Double) {
         let rel = (anchor.inverse * steadyPose).yawPitch
         if !following, abs(rel.yaw) > p.followDeadzone || (!p.lockPitch && abs(rel.pitch) > p.followDeadzone * 0.75) {
@@ -1493,10 +1577,12 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         lines.append("  anchor      " + ypr(anchor.ypr) + (following ? "   FOLLOWING" : "") + (devTyping ? "   typing prior" : ""))
         lines.append("  head→view   " + ypr(devHead.ypr) + "   (after locks)")
         lines.append("  locks       yaw \(onOff(p.lockYaw))  pitch \(onOff(p.lockPitch))  roll \(onOff(p.lockRoll))"
-                     + "   steady \(onOff(p.steady)) (" + String(format: "%.3f°", devSteadyDelta * 180 / .pi) + ")"
-                     + "   auto drift \(onOff(p.autoRecenter))   follow \(onOff(p.follow))" + (p.paused ? "   PAUSED" : ""))
-        lines.append(String(format: "  filter      %@   cutoff %.1f Hz   predict %.1f ms%@ (+7 ms bottom row)   trim %+.0f ms",
-                            p.smoothing.title, euro.cutoff, prediction * 1000,
+                     + "   hold \(onOff(p.steady && !p.compensatesMotion)) (" + String(format: "%.3f°", devSteadyDelta * 180 / .pi) + ")"
+                     + "   auto drift \(onOff(p.autoRecenter && !p.isSteadyFollow))   follow \(p.follow ? p.followStyle.title : "off")" + (p.paused ? "   PAUSED" : ""))
+        let filterDescription = p.compensatesMotion ? "Gyro motion compensation"
+            : String(format: "%@   cutoff %.1f Hz", p.smoothing.title, euro.cutoff)
+        lines.append(String(format: "  filter      %@   predict %.1f ms%@ (+7 ms bottom row)   trim %+.0f ms",
+                            filterDescription, prediction * 1000,
                             devPresentIn.map { String(format: " (present in %.1f ms)", $0 * 1000) } ?? "", p.predictionTrim * 1000))
         lines.append(String(format: "  view        zoom %.0f%% (target %.0f%%, 1:1 fix ×%.3f)   FOV %.0f°   texels/pixel %.2f   pixel lock %.0f%%   sharpness %.1f %@",
                             zoom * 100, p.zoom * 100, zoomFix, p.fovDiagonal, devTexelsPerPixel, lockBlend * 100, p.sharpness, p.sharpenStyle.rawValue))
@@ -1697,10 +1783,10 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         return proj * simd_double4x4(head.inverse * place)
     }
 
-    /// Keep some edge contrast during turns and ease between the two strengths.
+    /// Keep at least 80% of the selected sharpening during turns to preserve small text.
     static func motionSharpness(_ strength: Double, motion: Double) -> Double {
         let t = min(max(motion, 0), 1)
-        return strength * (1 - 0.4 * t * t * (3 - 2 * t))
+        return strength * (1 - 0.2 * t * t * (3 - 2 * t))
     }
 
     /// Only align corners already within about a pixel of their exact placement. Taper the blend

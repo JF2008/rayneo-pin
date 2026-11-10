@@ -57,13 +57,15 @@ If the default SDK cannot compile SwiftUI, see the [SDK selection notes](docs/de
 | ⌃⌥Y / P / E | Lock yaw / pitch / roll |
 | ⌃⌥I / O / 0 | Zoom in / out / reset |
 | ⌃⌥L / K | FOV +1° / −1° |
-| ⌃⌥1 / 2 / 3 | Preset: Desk / Sofa / Lying down |
-| ⌃⌥F | Smooth Follow |
+| ⌃⌥1 / ⌃⌥2 / ⌃⌥3 | Pinned / Steady Follow / Fixed View Height |
+| ⌃⌥F | Toggle the selected follow style |
 | ⌃⌥↑ / ↓ | Screen height ±2° |
 | ⌃⌥G | Turn-sensitivity calibration (start / finish) |
 | ⌃⌥D | Developer overlay |
 | ⌘, | Settings |
 | ⌃⌥Q | Quit |
+
+**Steady Follow** compensates small shakes on all three rotation axes and gently catches up with sustained turns, nods and tilts. Select it from **Preset** or press **⌃⌥2**. It uses continuous following, with motion compensation tuned separately from the screen's gradual movement. **Settings → Anchoring → Follow style** switches between Steady Follow and Smooth Follow, which waits until you turn past its dead zone.
 
 ## Calibration
 

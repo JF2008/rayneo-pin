@@ -20,6 +20,12 @@ The menu bar menu keeps the everyday actions: Recenter, Presets, Zoom, Display, 
 | Shortcuts | Every hotkey |
 | Privacy | Permissions and optional local diagnostics |
 
+Choose **Preset → Steady Follow** or press **⌃⌥2** for a screen that softens small shakes and gently follows your viewing direction. It compensates rotations left/right, up/down and sideways. The screen gradually catches up after both small sustained turns and larger movements. Recenter with **⌃⌥R** to place it in front of you immediately.
+
+Under **Anchoring**, the **Follow style** setting selects Steady Follow or Smooth Follow. The dead zone applies to Smooth Follow. Steady Follow manages its own motion filtering and disables competing recentering and pixel snapping controls while active. **⌃⌥F** toggles the selected follow style.
+
+Choose **Preset → Pinned** or press **⌃⌥1** to hold the screen at the angle you set with Recenter. Pinned uses gyro motion compensation with **Steady image** on. The options that move the anchor toward your gaze or typing apply in other modes.
+
 ## Display setups
 
 Choose a setup under **Display**.

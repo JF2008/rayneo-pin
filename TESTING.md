@@ -6,8 +6,8 @@ Every option below has its own switch in **Settings**, so you can turn it on and
 
 | Hotkey | Action |
 |---|---|
-| ⌃⌥1 / ⌃⌥2 / ⌃⌥3 | Preset: Desk / Sofa / Lying down |
-| ⌃⌥F | Smooth Follow on/off |
+| ⌃⌥1 / ⌃⌥2 / ⌃⌥3 | Pinned / Steady Follow / Fixed View Height |
+| ⌃⌥F | Selected follow style on/off |
 | ⌃⌥↑ / ⌃⌥↓ | Raise / lower the screen (2° steps) |
 | ⌃⌥G | Start / finish the full-turn sensitivity calibration |
 | Double tap on the glasses | Recenter |
@@ -34,7 +34,7 @@ On = enabled by default.
 | Option | Default | What to look for |
 |---|---|---|
 | Sharpening Style: Adaptive (RCAS) / **Unsharp Mask** | Unsharp | AMD's per-pixel sharpening; it can't draw halos. The unsharp mask is clamped to the neighbouring pixels so it can't overshoot, and scored best in the render lab. Compare at High sharpness. |
-| Soften Sharpening During Turns | on | Keeps some edge contrast during turns and eases back to full sharpening when you stop. |
+| Soften Sharpening During Turns | on | Keeps at least 80% of the selected sharpening during turns and eases back to full strength when you stop. |
 | Smart Sampling | on | Bicubic (Catmull-Rom) when the screen is enlarged, 4× rotated-grid sampling when shrunk. Look at small text at zoom 120% and 70%. |
 | Pixel Lock When Still | on | Near 1:1 scale, hold still and recenter. The image eases onto the pixel grid only when all four corners are already within about one pixel, so the screen keeps its pinned angle. Developer mode: `pixel lock 100%`, `1:1 fix ×…`. |
 | Curved Ultrawide Screen | on | 21:9 and wider bend around you, so the edges are as far away and as sharp as the middle. |
@@ -44,7 +44,8 @@ On = enabled by default.
 
 | Option | Default | What to look for |
 |---|---|---|
-| Presets | — | **Desk**: fixed in space. **Sofa**: Smooth Follow + roll locked. **Lying Down**: Smooth Follow + pitch and roll locked. |
+| Presets | — | **Pinned** holds its anchor while compensating head motion. Turn slightly and hold there. The screen should stay at the original angle even if automatic recentering is enabled for other modes. **Steady Follow** compensates small rotations and gradually follows sustained turns on all three axes. **Fixed View Height** enables Smooth Follow and keeps the screen steady in your view as you nod or tilt your head. |
+| Steady Follow | off | Turn, stop, reverse, nod and tilt. The screen should ease toward your viewing direction and settle smoothly. Small shakes should be compensated continuously. Recenter resets the motion filter. This mode manages smoothing and recentering, and keeps pixel snapping off while active. |
 | Smooth Follow + Dead Zone | off, 20° | The screen stays put until you look past the dead zone, then glides back in front of you. Hides drift. |
 | Recenter After Looking Away | off | Look more than ~35° away for 10 s and then hold still: it recenters there. |
 | Double-Tap to Recenter | on | Two sharp taps on the frame. Thresholds came from Rokid hardware: if it misses taps or fires on its own, tap, then include `taps / peak jerk / peak Δa` from developer mode in an issue. |
@@ -92,7 +93,8 @@ Also always on:
 3. **Drift:** do 20 minutes of normal use from a cold start with Glasses Only, first with Temperature Compensation off and then on. Note how far the screen drifted. Repeat with Kalman.
 4. **AirPods:** with Glasses + AirPods, check that `bias learn` settles, and that the heading correction moves less than before.
 5. **Double tap:** tap twice on the temple. Also check it doesn't fire while walking or nodding.
-6. **Follow:** on the sofa, use the Sofa preset, look around, and look back.
+6. **Follow.** Enable Smooth Follow in Anchoring, then turn past the dead zone and check that the screen glides back into view. Select Fixed View Height and check that it keeps its height in your view as you look up or down.
+   Select Steady Follow with ⌃⌥2, make small head movements, then turn farther and stop. Check that it smoothly catches up, including after a slow small turn. Recenter, remove and put on the glasses, and switch between presets to check for jumps or stale motion.
 7. **CPU:** compare Activity Monitor with Skip Frames on and off while reading a static page.
 8. **Camera:** a silly one. Turn it on facing the Mac, turn your head a few times, then check whether drift stays at zero.
 

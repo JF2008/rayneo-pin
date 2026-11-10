@@ -261,11 +261,11 @@ struct SettingsView: View {
                 Row(title: "Recenter the screen", detail: "Or press ⌃⌥R, or double-tap the glasses.") {
                     Button("Recenter", action: m.run { m.app.recenter() })
                 }
-                Row(title: "Preset", detail: "Desk keeps the screen fixed. Sofa and Lying Down let it follow you.") {
+                Row(title: "Preset", detail: "Steady Follow softens shakes and gently catches up with your turns.") {
                     HStack {
-                        Button("Desk", action: m.run { m.app.applyPreset("desk") })
-                        Button("Sofa", action: m.run { m.app.applyPreset("sofa") })
-                        Button("Lying Down", action: m.run { m.app.applyPreset("lying") })
+                        Button(ScreenPreset.pinned.rawValue, action: m.run { m.app.presetPinned() })
+                        Button(ScreenPreset.steadyFollow.rawValue, action: m.run { m.app.presetSteadyFollow() })
+                        Button(ScreenPreset.fixedViewHeight.rawValue, action: m.run { m.app.presetFixedViewHeight() })
                     }
                 }
             }
@@ -401,6 +401,7 @@ struct SettingsView: View {
                 ToggleRow(title: "Sharper sampling", detail: "Bicubic instead of bilinear: crisp strokes even while the screen moves.", isOn: m.flag("smartFilter"))
                 ToggleRow(title: "Soften sharpening during turns", detail: "Keeps text sharp while reducing shimmer as you turn.", isOn: m.flag("motionSharpen"))
                 ToggleRow(title: "Pixel lock when still", detail: "Aligns the screen to exact pixels when it is already nearly aligned.", isOn: m.flag("pixelLock"))
+                    .disabled(m.app.settings.isSteadyFollow)
             } header: {
                 Text("Text clarity")
             } footer: {
@@ -428,7 +429,11 @@ struct SettingsView: View {
                 Row(title: "Gyro", detail: "Put the glasses on a table for 3 s. Fixes most drift.") {
                     Button("Calibrate…", action: m.run { m.app.calibrate() })
                 }
-                ToggleRow(title: "Steady image", detail: "Ignores heartbeat and micro-movements under 0.1°.", isOn: m.value(\.steady))
+                ToggleRow(title: "Steady image", detail: m.app.settings.isSteadyFollow
+                          ? "Steady Follow continuously compensates small head movements."
+                          : m.app.settings.currentPreset == .pinned ? "Compensates small head movements while keeping the screen anchored."
+                          : "Ignores heartbeat and micro-movements under 0.1°.", isOn: m.value(\.steady))
+                    .disabled(m.app.settings.isSteadyFollow)
             }
             if m.app.settings.tracking != .glasses {
                 Section("AirPods calibration") {
@@ -463,19 +468,31 @@ struct SettingsView: View {
     private var anchoring: some View {
         Form {
             Section("Following") {
-                ToggleRow(title: "Smooth follow", detail: "The screen stays put until you look past the dead zone, then glides back in front of you. ⌃⌥F", isOn: m.flag("follow"))
-                Row(title: "Dead zone") {
+                ToggleRow(title: m.app.settings.followStyle.title,
+                          detail: m.app.settings.followStyle == .steady
+                          ? "Softens small shakes and gently follows turns, nods and tilts. ⌃⌥F"
+                          : "The screen stays put until you look past the dead zone, then glides back in front of you. ⌃⌥F", isOn: m.flag("follow"))
+                Row(title: "Follow style") {
+                    Picker("", selection: m.choice("followStyle")) {
+                        ForEach(FollowStyle.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
+                    }
+                    .labelsHidden().fixedSize()
+                }
+                Row(title: "Dead zone", detail: "Applies to Smooth Follow.") {
                     Picker("", selection: m.choice("followDeadzone")) {
                         ForEach(["10", "20", "30", "45"], id: \.self) { Text("\($0)°").tag($0) }
                     }
                     .labelsHidden().fixedSize()
                 }
+                .disabled(m.app.settings.followStyle == .steady)
                 ToggleRow(title: "Recenter after looking away", detail: "Look elsewhere for 10 s and hold still: the screen moves there.", isOn: m.flag("lookAwayRecenter"))
+                    .disabled(!m.app.settings.allowsAutomaticAnchoring)
             }
             Section("Recentering") {
                 ToggleRow(title: "Double-tap the glasses to recenter", isOn: m.flag("doubleTap"))
                 ToggleRow(title: "Center when you put the glasses on", detail: "Once your head settles, the screen is centered where you look.", isOn: m.flag("recenterOnWear"))
-                ToggleRow(title: "Auto drift correction", detail: "Slowly turns the screen toward where you look on average.", isOn: m.value(\.autoRecenter))
+                ToggleRow(title: "Auto drift correction", detail: "Slowly turns the screen toward where you look on average. Pinned holds its anchor.", isOn: m.value(\.autoRecenter))
+                    .disabled(!m.app.settings.allowsAutomaticAnchoring)
             }
             Section("Comfort") {
                 Row(title: "Neck saver", detail: "Turn less, see more: 1.5× means turning 30° shows 45°.") {
@@ -517,6 +534,7 @@ struct SettingsView: View {
             Section("Experimental") {
                 ToggleRow(title: "Mac camera as drift reference", detail: "Sees which way your face points. Never drifts while you face the Mac.", isOn: m.flag("cameraDrift"))
                 ToggleRow(title: "Typing hint", detail: "While typing, the screen very slowly turns so the caret is where your head points.", isOn: m.flag("typingDrift"))
+                    .disabled(!m.app.settings.allowsAutomaticAnchoring)
                 Row(title: "Probe glasses calibration", detail: "Read-only query; the reply shows in developer mode.") {
                     Button("Probe", action: m.run { m.app.probeCalibration() })
                 }
@@ -527,13 +545,16 @@ struct SettingsView: View {
     private var performance: some View {
         Form {
             Section("Motion") {
-                Row(title: "Smoothing", detail: "1€ adapts to speed: steady when still, no lag when turning.") {
+                Row(title: "Smoothing", detail: m.app.settings.compensatesMotion ? "Motion compensation uses the gyro to track small movements."
+                    : "1€ adapts to speed: steady when still, no lag when turning.") {
                     Picker("", selection: m.choice("smoothing")) {
                         Text("1€ Filter").tag(SmoothingMode.oneEuro.rawValue); Text("Classic").tag(SmoothingMode.classic.rawValue)
                     }
                     .labelsHidden().fixedSize()
                 }
+                .disabled(m.app.settings.compensatesMotion)
                 ToggleRow(title: "Predict from the filtered pose", detail: "Less jitter than extrapolating raw gyro noise.", isOn: m.flag("predictFiltered"))
+                    .disabled(m.app.settings.compensatesMotion)
                 Row(title: "Frame pacing", detail: "Metal Display Link predicts to when the frame really reaches the panel.") {
                     Picker("", selection: m.choice("pacing")) {
                         Text("Metal Display Link").tag(FramePacing.metalLink.rawValue); Text("Classic").tag(FramePacing.classic.rawValue)
@@ -569,8 +590,9 @@ struct SettingsView: View {
     }
 
     static let hotkeys: [(String, String)] = [
-        ("⌃⌥R", "Recenter"), ("⌃⌥T", "Pause tracking"), ("⌃⌥1", "Desk preset"), ("⌃⌥2", "Sofa preset"),
-        ("⌃⌥3", "Lying-down preset"), ("⌃⌥F", "Smooth follow on/off"), ("⌃⌥I", "Zoom in"), ("⌃⌥O", "Zoom out"),
+        ("⌃⌥R", "Recenter"), ("⌃⌥T", "Pause tracking"), ("⌃⌥1", ScreenPreset.pinned.rawValue),
+        ("⌃⌥2", ScreenPreset.steadyFollow.rawValue), ("⌃⌥3", ScreenPreset.fixedViewHeight.rawValue),
+        ("⌃⌥F", "Follow on/off"), ("⌃⌥I", "Zoom in"), ("⌃⌥O", "Zoom out"),
         ("⌃⌥0", "Actual size"), ("⌃⌥↑", "Raise the screen"), ("⌃⌥↓", "Lower the screen"),
         ("⌃⌥Y", "Lock yaw (follow left/right)"), ("⌃⌥P", "Lock pitch (follow up/down)"), ("⌃⌥E", "Lock roll (follow tilt)"),
         ("⌃⌥L", "Field of view +1°"), ("⌃⌥K", "Field of view −1°"), ("⌃⌥G", "Turn-sensitivity calibration"),

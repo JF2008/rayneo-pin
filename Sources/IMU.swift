@@ -592,12 +592,12 @@ final class IMU {
 
     private var proximityChange: Double?
 
-    /// The proximity sensor (Air 4 Pro) reads 65535 on a head and about 1100–1250 off it. Worn after
-    /// 0.3 s above 20000, off after 1.5 s below 5000, so a glance away or a bump doesn't count.
+    /// Air 4 Pro readings vary with fit. Values around 15000–16000 can be worn, while table
+    /// readings are typically below 2000. Use separate thresholds and wait through brief changes.
     /// A reading of 0 (sensor disabled, or a model without it) changes nothing. Called under `lock`.
     private func updateWorn(_ p: Double, _ t: Double) {
         let wantWorn: Bool
-        if p > 20000 { wantWorn = true } else if p > 300, p < 5000 { wantWorn = false } else { proximityChange = nil; return }
+        if p > 10000 { wantWorn = true } else if p > 300, p < 5000 { wantWorn = false } else { proximityChange = nil; return }
         guard wantWorn != raw.worn else { proximityChange = nil; return }
         let since = proximityChange ?? t
         proximityChange = since
