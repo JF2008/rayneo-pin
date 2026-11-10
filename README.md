@@ -11,13 +11,15 @@ Head-tracked (3DoF) screen pinning for **RayNeo Air 4 Pro** on macOS: a native m
 
 ## Installation
 
-From the project folder, build the app with the Swift tools on your Mac:
+Quit RayNeoPin, then run this from your local project folder to install or update it:
 
 ```bash
-./build.sh
+./build.sh --install
 ```
 
-Copy the resulting `RayNeoPin.app` to Applications in Finder and open it there. For a new build, quit the running app, rebuild from your local checkout, and replace the copy in Applications. The app and build script work offline.
+The script builds and verifies the app offline, then replaces `/Applications/RayNeoPin.app` in place. Your settings and calibration carry over. Reopen RayNeoPin from Applications after the build finishes. For a build in the project folder, run `./build.sh`.
+
+If the default SDK cannot compile SwiftUI, see the [SDK selection notes](docs/development.md#local-checks).
 
 **First run:** grant **Screen & System Audio Recording** (the app relaunches itself once granted), hold still for one second, and optionally run **Calibrate Gyro (glasses on a table)…**.
 

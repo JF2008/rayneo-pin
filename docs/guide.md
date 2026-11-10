@@ -2,7 +2,7 @@
 
 ## Local builds
 
-Use the [local installation steps](../README.md#installation) to build and install RayNeoPin. macOS may ask for Screen Recording permission again after an ad-hoc rebuild. To use an existing local code-signing identity, pass its name in `SIGN_ID` when running `build.sh`.
+Quit RayNeoPin and run `./build.sh --install` from the project folder to update the app in Applications. macOS may ask for Screen Recording permission again after an ad-hoc rebuild. To use an existing local code-signing identity, pass its name in `SIGN_ID` when running `build.sh`.
 
 ## Menu and Settings
 
