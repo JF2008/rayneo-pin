@@ -27,8 +27,12 @@ final class SettingsModel: ObservableObject {
         Binding(get: { self.app.settings.flag(key) }, set: { self.app.setFlag(key, $0); self.changed() })
     }
 
-    var telemetry: Binding<TelemetryChoice> {
-        Binding(get: { self.app.telemetryChoice ?? .off }, set: { self.app.setTelemetryChoice($0); self.changed() })
+    var recordDiagnostics: Binding<Bool> {
+        Binding(get: { self.app.settings.recordDiagnostics }, set: {
+            self.app.settings.recordDiagnostics = $0
+            self.app.applyExtras()
+            self.changed()
+        })
     }
 
     func choice(_ key: String) -> Binding<String> {
@@ -278,33 +282,16 @@ struct SettingsView: View {
             Section("Permissions") {
                 PermissionsView(model: PermissionsModel(m.app)).padding(.vertical, 4)
             }
-            Section {
-                Picker("Telemetry", selection: m.telemetry) {
-                    ForEach(TelemetryChoice.allCases, id: \.self) { c in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(c.title)
-                            Text(c.detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
-                        .tag(c)
-                    }
-                }
-                .pickerStyle(.radioGroup)
-                .labelsHidden()
-            } header: {
-                Text("Telemetry")
-            } footer: {
-                Text("Telemetry only exists to find and fix drift and tracking glitches. It's off unless you turn it on, and Off stops it immediately.")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            Section("Diagnostics") {
+                ToggleRow(title: "Record diagnostics on this Mac",
+                          detail: "Off by default. Records motion and timing to help diagnose drift and tracking glitches.",
+                          isOn: m.recordDiagnostics)
             }
             Section("Your recordings") {
-                Row(title: "On this Mac", detail: "~/Library/Logs/RayNeoPin, one folder per session (the last 8 are kept). Export zips the current session onto the Desktop.") {
-                    HStack {
-                        Button("Show in Finder") {
-                            try? FileManager.default.createDirectory(at: Telemetry.folder, withIntermediateDirectories: true)
-                            NSWorkspace.shared.activateFileViewerSelecting([Telemetry.shared.session ?? Telemetry.folder])
-                        }
-                        Button("Export Session", action: m.run { m.app.exportTelemetry() })
+                Row(title: "On this Mac", detail: "~/Library/Logs/RayNeoPin, one folder per session. The last 8 are kept.") {
+                    Button("Show in Finder") {
+                        try? FileManager.default.createDirectory(at: Telemetry.folder, withIntermediateDirectories: true)
+                        NSWorkspace.shared.activateFileViewerSelecting([Telemetry.shared.session ?? Telemetry.folder])
                     }
                 }
                 Row(title: "Delete all recordings", detail: "Removes every session from this Mac.") {
@@ -315,7 +302,9 @@ struct SettingsView: View {
                         alert.addButton(withTitle: "Delete")
                         alert.addButton(withTitle: "Cancel")
                         alert.buttons.first?.hasDestructiveAction = true
-                        if alert.runModal() == .alertFirstButtonReturn { m.app.deleteTelemetry() }
+                        if alert.runModal() == .alertFirstButtonReturn {
+                            Telemetry.shared.deleteAll { m.app.applyExtras() }
+                        }
                     }
                 }
             }
@@ -598,25 +587,6 @@ struct SettingsView: View {
                 }
                 .padding(.vertical, 6)
             }
-            Section {
-                Row(title: "Updates", detail: "Rebuilds from the latest source of your channel.") {
-                    Button("Check for Updates…", action: m.run { m.app.update() })
-                }
-                Row(title: "Update channel", detail: m.app.updateChannel.detail + " Switching updates right away.") {
-                    Picker("", selection: Binding(get: { m.app.updateChannel }, set: { c in m.run { m.app.setUpdateChannel(c) }() })) {
-                        ForEach(UpdateChannel.allCases, id: \.self) { Text($0.title).tag($0) }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .fixedSize()
-                }
-                Row(title: "Source code") {
-                    Link("GitHub", destination: URL(string: "https://github.com/Fuut4/rayneo-pin")!)
-                }
-                Row(title: "Support", detail: "If RayNeoPin is useful to you.") {
-                    Link("☕ Buy Me a Coffee", destination: AppDelegate.coffeeURL)
-                }
-            }
         }
     }
 
@@ -625,8 +595,7 @@ struct SettingsView: View {
         .trimmingCharacters(in: .whitespacesAndNewlines) ?? "dev"
 }
 
-/// `RayNeoPin --settings-snapshot <folder>`: renders every Settings page to a PNG (used by CI, so the
-/// layout can be checked without a Mac at hand).
+/// `RayNeoPin --settings-snapshot <folder>`: renders every Settings page to a local PNG.
 enum SettingsSnapshot {
     static func run(_ folder: URL) {
         let app = NSApplication.shared
@@ -658,20 +627,6 @@ enum SettingsSnapshot {
             if let view = w.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
                 view.cacheDisplay(in: view.bounds, to: rep)
                 try? rep.representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent("permissions.png"))
-            }
-            w.orderOut(nil)
-        }
-        // The first-launch telemetry question.
-        do {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 600),
-                             styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
-            w.titlebarAppearsTransparent = true
-            w.contentViewController = NSHostingController(rootView: ConsentView { _ in })
-            w.orderFront(nil)
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 1))
-            if let view = w.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
-                view.cacheDisplay(in: view.bounds, to: rep)
-                try? rep.representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent("consent.png"))
             }
             w.orderOut(nil)
         }

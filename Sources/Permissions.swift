@@ -4,8 +4,8 @@
 // missing.
 //
 // Builds signed ad-hoc (no Apple Development certificate) get a new code identity on every
-// update, and macOS ties permissions to that identity: the old toggle stays "on" but no longer
-// applies. After such an update the stale entries are reset (`tccutil reset <service> <bundle>`)
+// rebuild, and macOS ties permissions to that identity: the old toggle stays "on" but no longer
+// applies. After such a rebuild the stale entries are reset (`tccutil reset <service> <bundle>`)
 // so asking again starts clean.
 
 import AppKit
@@ -169,9 +169,9 @@ enum Permission: String, CaseIterable, Identifiable {
         return flags & SecCodeSignatureFlags.adhoc.rawValue != 0
     }
 
-    /// After an update of an ad-hoc build, the old grants point at the previous build: clear them
+    /// After an ad-hoc rebuild, the old grants point at the previous build: clear them
     /// so macOS asks cleanly instead of showing a switch that is on but does nothing.
-    static func resetStaleAfterUpdate() {
+    static func resetStaleAfterRebuild() {
         let key = "permissionsRevision"
         let revision = SettingsView.revision
         defer { UserDefaults.standard.set(revision, forKey: key) }
@@ -179,7 +179,7 @@ enum Permission: String, CaseIterable, Identifiable {
               !CGPreflightScreenCaptureAccess() else { return }
         Permission.screenRecording.reset()
         if !AXIsProcessTrusted() { Permission.accessibility.reset() }
-        Telemetry.shared.event("stale permissions reset after update", details: "\(last) → \(revision)", time: CACurrentMediaTime())
+        Telemetry.shared.event("stale permissions reset after rebuild", details: "\(last) → \(revision)", time: CACurrentMediaTime())
     }
 }
 
@@ -230,7 +230,7 @@ struct PermissionsView: View {
             }
             ForEach(model.shown) { p in row(p) }
             if Permission.adHocSigned {
-                Text("This build isn't signed with a developer certificate, so macOS may ask again after updates.")
+                Text("This build isn't signed with a developer certificate, so macOS may ask again after rebuilds.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }

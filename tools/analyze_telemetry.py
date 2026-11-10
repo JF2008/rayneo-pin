@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Analyzes a RayNeoPin telemetry session: a text summary, anomalies, and report.html with charts.
 
-    python3 tools/analyze_telemetry.py [session folder or exported .zip]
+    python3 tools/analyze_telemetry.py [session folder or saved .zip]
 
 Without an argument it reads the newest session in ~/Library/Logs/RayNeoPin. Standard library only.
 The report is written next to the data (report.html) and opened on macOS.
@@ -35,7 +35,7 @@ def find_session(arg):
         return arg
     sessions = sorted(glob.glob(os.path.join(LOGS, "session-*")))
     if not sessions:
-        sys.exit(f"No telemetry sessions in {LOGS}. Turn on Settings › General › Record telemetry.")
+        sys.exit(f"No telemetry sessions in {LOGS}. Turn on Settings › Privacy › Record diagnostics on this Mac.")
     return sessions[-1]
 
 

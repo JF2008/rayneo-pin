@@ -38,6 +38,11 @@ final class Settings {
     var developer: Bool { get { bool("developer", false) } set { d.set(newValue, forKey: "developer") } }
     /// Developer data also in a window on the Mac (off: only in the glasses).
     var developerOnMac: Bool { get { bool("developerOnMac", false) } set { d.set(newValue, forKey: "developerOnMac") } }
+    /// Only an explicit choice to record locally enables diagnostics.
+    var recordDiagnostics: Bool {
+        get { d.string(forKey: "telemetryChoice") == "local" }
+        set { d.set(newValue ? "local" : "off", forKey: "telemetryChoice") }
+    }
     var resolution: VirtualMonitor.Resolution {
         get { VirtualMonitor.Resolution.allCases.first { "\($0)" == d.string(forKey: "resolutionMode") } ?? .crisp }
         set { d.set("\(newValue)", forKey: "resolutionMode") }
@@ -64,8 +69,6 @@ final class Settings {
         "strictAccel": true, "temperatureComp": true, "airPodsBias": true, "airPodsScale": false,
         "cameraDrift": false, "typingDrift": false,
         "predictFiltered": true, "skipIdle": true, "metalHUD": false, "gammaResample": true, "reclaimAirPods": true, "recenterOnWear": true,
-        // Off until the person chooses otherwise (Privacy.swift).
-        "telemetry": false, "uploadTelemetry": false,
     ]
 
     func flag(_ key: String) -> Bool { bool(key, Settings.flagDefaults[key] ?? false) }
@@ -137,7 +140,7 @@ final class Settings {
         p.cameraDrift = flag("cameraDrift")
         p.typingDrift = flag("typingDrift")
         p.metalHUD = flag("metalHUD")
-        p.telemetry = flag("telemetry")
+        p.telemetry = recordDiagnostics
     }
 }
 
@@ -168,8 +171,6 @@ func installHotKeys(_ keys: [(Int, () -> Void)]) {
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    static let coffeeURL = URL(string: "https://buymeacoffee.com/fuut4")!
-
     let settings = Settings()
     lazy var imu = IMU(savedBias: settings.gyroBias)
     let capture = Capture()
@@ -204,7 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var cursorShape: Int?
     var cursorLook: (image: NSImage, hotSpot: NSPoint)?
 
-    /// SIGTERM (installer, `pkill`) skips applicationWillTerminate, which restores the hidden
+    /// SIGTERM skips applicationWillTerminate, which restores the hidden
     /// cursor and puts the glasses back in 2D; route it through a normal quit instead.
     private var termSource: DispatchSourceSignal?
 
@@ -214,7 +215,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         termSource?.setEventHandler { AppDelegate.quit() }
         termSource?.resume()
 
-        askTelemetryConsentIfNeeded()
         imu.scale = settings.gyroScale
         if let model = settings.temperatureModel { imu.temperatureModel = model }
         imu.onDoubleTap = { [weak self] in
@@ -332,8 +332,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }) { self.placeDeveloperPanel() }
         }
 
-        // After an update of an ad-hoc build the old grants no longer apply: clear them, then ask.
-        Permission.resetStaleAfterUpdate()
+        // After an ad-hoc rebuild the old grants no longer apply: clear them, then ask.
+        Permission.resetStaleAfterRebuild()
         if !CGPreflightScreenCaptureAccess() { permissionMissing() }
         fence.start()
         applySetup()
@@ -749,15 +749,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(toggle("Developer Mode", #selector(toggleDeveloper), key: "d") { [weak self] in self?.settings.developer == true })
         menu.addItem(item("Settings…", #selector(showSettings), key: ",", modifiers: .command))
         menu.addItem(item("Permissions…", #selector(showPermissions)))
-        menu.addItem(item("Check for Updates…", #selector(update)))
-        let channels = NSMenu()
-        for c in UpdateChannel.allCases {
-            let i = toggle(c.title, #selector(pickUpdateChannel(_:))) { [weak self] in self?.updateChannel == c }
-            i.representedObject = c.rawValue
-            i.toolTip = c.detail
-            channels.addItem(i)
-        }
-        menu.addItem(submenu("Update Channel", channels))
         menu.addItem(.separator())
         menu.addItem(item("Quit RayNeoPin", #selector(quitApp), key: "q"))
         statusItem.menu = menu
@@ -874,10 +865,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Pushes every setting to the renderer, the sensor fusion and the optional references.
     func applyExtras() {
         renderer?.update { settings.apply(to: &$0) }
-        // Uploading is chosen when a session starts; switching it restarts the session.
-        let upload = settings.flag("uploadTelemetry")
-        if Telemetry.shared.upload != upload { Telemetry.shared.upload = upload; Telemetry.shared.stop() }
-        if settings.flag("telemetry") { Telemetry.shared.start(info: sessionInfo()) } else { Telemetry.shared.stop() }
+        if settings.recordDiagnostics { Telemetry.shared.start(info: sessionInfo()) } else { Telemetry.shared.stop() }
         imu.configure(mode: settings.fusionMode, strictAccel: settings.flag("strictAccel"), temperature: settings.flag("temperatureComp"))
         if settings.flag("cameraDrift") {
             if face == nil {
@@ -921,15 +909,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for k in keys { if let v = UserDefaults.standard.object(forKey: k), JSONSerialization.isValidJSONObject([k: v]) { stored[k] = v } }
         info["settings"] = stored
         return info
-    }
-
-    @objc func exportTelemetry() {
-        renderer?.show("Exporting the telemetry session…", seconds: 3, icon: "square.and.arrow.up")
-        Telemetry.shared.export { [weak self] url in
-            guard let url else { self?.renderer?.show("No telemetry session to export", seconds: 3, icon: "exclamationmark.triangle.fill", tone: .warning); return }
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-            self?.renderer?.show("Telemetry exported to the Desktop", seconds: 3, icon: "square.and.arrow.up", tone: .success)
-        }
     }
 
     func rebuildRenderer() {
@@ -1463,128 +1442,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let f = settings.fovDiagonal
         renderer?.update { $0.fovDiagonal = f }
         renderer?.show(String(format: "Field of view %.0f°", f), seconds: 1, icon: "viewfinder")
-    }
-
-    @objc func coffee() { NSWorkspace.shared.open(AppDelegate.coffeeURL) }
-
-    static let sourceFolder = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/RayNeoPin/src")
-
-    /// The branch updates come from, as install.sh last checked it out.
-    var updateChannel: UpdateChannel {
-        let head = (try? String(contentsOf: AppDelegate.sourceFolder.appendingPathComponent(".git/HEAD"), encoding: .utf8)) ?? ""
-        return head.trimmingCharacters(in: .whitespacesAndNewlines) == "ref: refs/heads/main" || head.isEmpty ? .release : .developer
-    }
-
-    @objc func pickUpdateChannel(_ sender: NSMenuItem) {
-        if let c = (sender.representedObject as? String).flatMap(UpdateChannel.init) { setUpdateChannel(c) }
-    }
-
-    /// Switches channel and updates right away to its latest version.
-    func setUpdateChannel(_ channel: UpdateChannel) {
-        guard channel != updateChannel else { return }
-        runUpdate(branch: channel.rawValue)
-    }
-
-    @objc func update() { runUpdate(branch: nil) }
-
-    /// Pulls the latest source (of `branch`, or the current channel), rebuilds, reinstalls and
-    /// relaunches (see install.sh).
-    func runUpdate(branch: String?) {
-        let script = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/RayNeoPin/src/install.sh").path
-        guard FileManager.default.fileExists(atPath: script) else {
-            renderer?.showCard(OverlayState(tone: .warning, icon: "exclamationmark.triangle.fill", title: "Updates need the installer",
-                                            message: "Install RayNeoPin with install.sh to update from the menu."), seconds: 5)
-            return
-        }
-        guard updateProcess == nil else { return }
-        renderer?.show("Checking for updates…", seconds: 3, icon: "arrow.down.circle.fill", tone: .progress)
-        updateProgress(step: 0, of: 4, "Checking for updates…")
-        let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/RayNeoPin-update.log")
-        FileManager.default.createFile(atPath: logURL.path, contents: nil)
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = [script]
-        var environment = ProcessInfo.processInfo.environment
-        environment["RAYNEOPIN_FROM_APP"] = "1"
-        if let branch { environment["RAYNEOPIN_BRANCH"] = branch }
-        p.environment = environment
-        p.standardOutput = try? FileHandle(forWritingTo: logURL)
-        p.standardError = p.standardOutput
-        // Follow the script's "==> step/total" lines while it runs.
-        let started = Date()
-        updateTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self, let log = try? String(contentsOf: logURL, encoding: .utf8),
-                  let line = log.split(separator: "\n").last(where: { $0.hasPrefix("==> ") }) else { return }
-            let parts = line.dropFirst(4).split(separator: " ", maxSplits: 1)
-            let fraction = parts.first?.split(separator: "/").compactMap { Int($0) } ?? []
-            guard fraction.count == 2, parts.count == 2 else { return }
-            let seconds = Int(Date().timeIntervalSince(started))
-            self.updateProgress(step: fraction[0], of: fraction[1], String(parts[1]), detail: "\(seconds) s")
-            self.renderer?.showCard(OverlayState(tone: .progress, icon: "arrow.down.circle.fill", title: "Updating RayNeoPin",
-                                                     message: String(parts[1]),
-                                                     detail: "\(seconds) s"), seconds: 2)
-        }
-        // The script builds and installs a new version, then this app restarts into it.
-        p.terminationHandler = { [weak self] p in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.updateTimer?.invalidate()
-                self.updateTimer = nil
-                self.updateProcess = nil
-                // The script's last line says what it did, e.g. "up to date (61775b3, test/everything)".
-                let last = (try? String(contentsOf: logURL, encoding: .utf8))?
-                    .split(separator: "\n").last.map(String.init) ?? ""
-                let message = p.terminationStatus != 0 ? "Update failed — see ~/Library/Logs/RayNeoPin-update.log"
-                    : last.contains(" installed to ") ? "Updated — restarting…" : (last.isEmpty ? "You have the latest version" : last)
-                self.renderer?.show(message, seconds: 6)
-                let installed = p.terminationStatus == 0 && last.contains(" installed to ")
-                if installed {
-                    self.updateProgress(step: 4, of: 4, "Restarting into the new version…")
-                } else {
-                    self.updateProgress(step: 4, of: 4, message, finished: true, failed: p.terminationStatus != 0)
-                }
-                if installed { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.relaunch() } }
-            }
-        }
-        updateProcess = p
-        do { try p.run() } catch {
-            updateTimer?.invalidate()
-            updateTimer = nil
-            updateProcess = nil
-            updateProgress(step: 0, of: 4, "Couldn't start the updater: \(error.localizedDescription)", failed: true)
-        }
-    }
-
-    var updateProcess: Process?
-    var updateTimer: Timer?
-    /// The update's steps on the Mac (the glasses may not be on): download, build, install, restart.
-    func updateProgress(step: Int, of total: Int, _ text: String, detail: String = "", finished: Bool = false, failed: Bool = false) {
-        if step != updateStep { updateStep = step; updateStepStart = Date() }
-        // Each step fills its share over its usual duration, so the bar keeps moving during the build.
-        let durations: [Int: Double] = [0: 4, 1: 5, 2: 60, 3: 3, 4: 2]
-        let within = min(Date().timeIntervalSince(updateStepStart) / (durations[step] ?? 5), 0.95)
-        let value = finished ? 1 : failed ? 0 : (Double(max(step - 1, 0)) + (step == 0 ? 0.1 : within)) / Double(total)
-        let state = OverlayState(tone: failed ? .warning : finished ? .success : .progress,
-                                 icon: failed ? "exclamationmark.triangle.fill" : finished ? "checkmark.circle.fill" : "arrow.down.circle.fill",
-                                 title: failed ? "Update failed" : finished ? text : "Updating RayNeoPin",
-                                 message: failed ? text : finished ? nil : text,
-                                 bar: failed ? .none : .linear(value), detail: detail.isEmpty ? nil : detail)
-        macCard.show(state, hideAfter: finished || failed ? 6 : nil)
-    }
-
-    private var updateStep = -1
-    private var updateStepStart = Date()
-}
-
-/// Where updates come from, like Apple's public betas: Release follows `main`, Developer follows
-/// `develop`, where new work lands first.
-enum UpdateChannel: String, CaseIterable {
-    case release = "main", developer = "develop"
-
-    var title: String { self == .release ? "Release" : "Developer" }
-    var detail: String {
-        self == .release ? "Tested versions." : "New features first, as soon as they're built. May be rough."
     }
 }

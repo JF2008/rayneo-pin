@@ -139,7 +139,7 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         var cameraDrift = false // the Mac's camera sees which way your face points
         var typingDrift = false // while typing you look at the caret
         var metalHUD = false
-        var telemetry = true // record sensors and decisions to ~/Library/Logs/RayNeoPin
+        var telemetry = false // record sensors and decisions to ~/Library/Logs/RayNeoPin
     }
 
     /// Fraction of the view width the screen covers at zoom 1.

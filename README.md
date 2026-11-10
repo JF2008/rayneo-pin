@@ -2,27 +2,22 @@
 
 Head-tracked (3DoF) screen pinning for **RayNeo Air 4 Pro** on macOS: a native menu-bar app over one USB-C cable, with no drivers or dependencies.
 
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-fuut4-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/fuut4)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-
 ## Requirements
 
 - Apple Silicon, macOS 14 or later (tested on 15.7).
 - RayNeo Air 4 Pro (`1bbb:af50`). Other RayNeo Air models are untested.
-- Xcode Command Line Tools: `xcode-select --install`.
+- Xcode or Xcode Command Line Tools already installed.
 - Optional: AirPods with head tracking (Pro, 3, 4, Max) or Beats Fit Pro.
 
 ## Installation
 
+From the project folder, build the app with the Swift tools on your Mac:
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Fuut4/rayneo-pin/main/install.sh | zsh
+./build.sh
 ```
 
-Clones to `~/Library/Application Support/RayNeoPin/src`, builds, installs to `/Applications`, launches. Re-running is a no-op when up to date; `--force` rebuilds.
-
-- **Updates:** **Check for Updates…** downloads, builds, installs and relaunches, with progress.
-- **Channels:** **Release** tracks `main`, **Developer** tracks `develop`. Switch under **Update Channel**.
-- **Signing:** `build.sh` signs with the first *Apple Development* identity, so Screen Recording access survives updates. Ad-hoc builds lose it on every rebuild.
+Copy the resulting `RayNeoPin.app` to Applications in Finder and open it there. For a new build, quit the running app, rebuild from your local checkout, and replace the copy in Applications. The app and build script work offline.
 
 **First run:** grant **Screen & System Audio Recording** (the app relaunches itself once granted), hold still for one second, and optionally run **Calibrate Gyro (glasses on a table)…**.
 
@@ -82,7 +77,7 @@ Off-head (proximity sensor: ~1200 off, 65535 worn) or unplugged: capture, render
 
 ## Privacy
 
-Telemetry is **off** until you opt in on first launch: record locally, or record and share. Motion and timing data only, no screen content, keystrokes, window titles or identifiers. Every recorded field, deletion and export are in **Settings › Privacy**. `tools/analyze_telemetry.py` turns a session into an HTML report.
+**Settings › Privacy** offers optional diagnostics, off by default. Motion and timing recordings stay in `~/Library/Logs/RayNeoPin`, where you can inspect or delete them. See [Privacy](docs/privacy.md) for details.
 
 ## Troubleshooting
 
@@ -92,13 +87,13 @@ Telemetry is **off** until you opt in on first launch: record locally, or record
 | Slow sideways drift | Gyro calibration, or Glasses + AirPods |
 | Screen swims when turning | FOV (⌃⌥L / ⌃⌥K) or turn-sensitivity calibration |
 | AirPods unused | Recenter; check Motion & Fitness access and *Connect to This Mac* |
-| Anything else | Issue with a developer-overlay screenshot or an exported telemetry session |
+| Anything else | Check the developer overlay for live status |
 
 ## Technical reference
 
 ### Glasses protocol
 
-Vendor HID, usage page `0xFF00`, 64-byte reports. Host → glasses `0x66 cmd value`; glasses → host `0x99 type`. Derived from [verncat/RayNeo-Air-3S-Pro-OpenVR](https://github.com/verncat/RayNeo-Air-3S-Pro-OpenVR); verified on Air 4 Pro.
+Vendor HID, usage page `0xFF00`, 64-byte reports. Host → glasses `0x66 cmd value`; glasses → host `0x99 type`. Derived from verncat/RayNeo-Air-3S-Pro-OpenVR; verified on Air 4 Pro.
 
 | Command | Effect |
 |---|---|
@@ -125,7 +120,7 @@ Acks are `0xC8`; byte 8 carries sleep `0x41` / wake `0x42` (not sent by every fi
 | Stage | Method |
 |---|---|
 | Orientation | Mahony complementary filter, gravity gated during acceleration; optional MEKF with bias state |
-| Gyro bias | Table calibration, persisted; [VQF](https://github.com/dlaidig/vqf)-style rest refinement (corrections < 0.6 °/s); bias-vs-temperature model |
+| Gyro bias | Table calibration, persisted; VQF-style rest refinement (corrections < 0.6 °/s); bias-vs-temperature model |
 | AirPods alignment | Clock offset by rate correlation; ear-mount rotation by Wahba (Davenport q-method); per-sample cross-check against the glasses gyro; reference jumps detected by rotation vector |
 | Drift correction | Heading offset held to the AirPods at ≤ 0.5 °/s, up to 2 °/s on a trusted fit; held while the AirPods are away |
 | Smoothing | 1€ filter, 0.1° soft dead zone |
@@ -134,12 +129,11 @@ Acks are `0xC8`; byte 8 carries sleep `0x41` / wake `0x42` (not sent by every fi
 
 ### AirPods handoff
 
-`audioaccessoryd` routes AirPods by Now Playing registration and mic activity ([WWDC23 10233](https://developer.apple.com/videos/play/wwdc2023/10233/)); notification sounds never move them. Control Center's switch and the AACP ownership messages ([LibrePods](https://github.com/librepods-org/librepods)) require private entitlements, so RayNeoPin uses the public signal only, and only on request.
+`audioaccessoryd` routes AirPods by Now Playing registration and mic activity (WWDC23 10233); notification sounds never move them. Control Center's switch and the AACP ownership messages (LibrePods) require private entitlements, so RayNeoPin uses the public signal only, and only on request.
 
 ## Development
 
 ```bash
-git clone https://github.com/Fuut4/rayneo-pin.git && cd rayneo-pin
 ./build.sh && open RayNeoPin.app
 ```
 
@@ -150,11 +144,11 @@ git clone https://github.com/Fuut4/rayneo-pin.git && cd rayneo-pin
 | `Sources/Renderer.swift` | Metal renderer, pose pipeline, developer overlay |
 | `Sources/Displays.swift` | Glasses and virtual displays, arrangement, cursor |
 | `Sources/Capture.swift` | ScreenCaptureKit capture |
-| `Sources/App.swift` | Menu, settings, setups, calibration, updates |
+| `Sources/App.swift` | Menu, settings, setups and calibration |
 | `Sources/SettingsWindow.swift`, `Overlay.swift` | Settings window, message cards |
-| `Sources/Telemetry.swift`, `Privacy.swift` | Telemetry, upload, consent |
+| `Sources/Telemetry.swift`, `Privacy.swift` | Local diagnostics and privacy disclosure |
 | `Sources/RenderLab.swift` | Offscreen text-clarity scoring |
-| `tests/main.swift` | Logic tests, run by CI |
+| `tests/main.swift` | Local logic tests |
 | `tools/probe.swift` | Raw HID dump |
 
 | Flag | Output |
@@ -165,13 +159,9 @@ git clone https://github.com/Fuut4/rayneo-pin.git && cd rayneo-pin
 | `--settings-snapshot <dir>` | PNGs of every Settings page and card |
 | `RAYNEOPIN_DEBUG=1` | Allows screenshots of the glasses window |
 
-CI compiles, runs the logic tests and the render lab on every push; results are published to `refs/lab/results`. Options and lab results: [TESTING.md](TESTING.md). Contributions and reports from other models: [CONTRIBUTING.md](CONTRIBUTING.md).
+Run the [logic tests](docs/development.md#local-checks) and [render lab](TESTING.md) on your Mac. See [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines.
 
 Open work: magnetometer fusion, a notarized release, support for other RayNeo models.
-
-## Support
-
-Claude writes the code; Fuut4 pays for the tokens. [Buy Fuut4 a coffee](https://buymeacoffee.com/fuut4) so Claude keeps its job.
 
 ## License
 

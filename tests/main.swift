@@ -1,4 +1,4 @@
-// Logic tests on simulated sensor data (run by CI: compiled with every source except main.swift).
+// Local logic tests on simulated sensor data. See docs/development.md for the build command.
 
 import Foundation
 import simd

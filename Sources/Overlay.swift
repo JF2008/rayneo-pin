@@ -1,5 +1,5 @@
 // The one card every message uses, in the glasses and on the Mac: calibrations (AirPods, gyro,
-// turn sensitivity), updates, notices and short confirmations share the same layout, wording
+// turn sensitivity), notices and short confirmations share the same layout, wording
 // style and progress bars.
 
 import AppKit
@@ -170,7 +170,7 @@ struct GlassesOverlay: View {
 }
 
 /// The same card on the Mac's own screen, top center, for things done with the glasses off
-/// (gyro calibration on a table, updates).
+/// (gyro calibration on a table).
 final class MacCard {
     private let model = OverlayModel()
     private var panel: NSPanel?

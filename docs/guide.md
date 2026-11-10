@@ -1,10 +1,8 @@
 # User guide
 
-## Updates
+## Local builds
 
-**Update channels.** Like Apple's betas, **Update Channel** in the menu (or Settings › About) picks where updates come from: **Release** follows `main`, **Developer** follows `develop`, where new work lands first. Switching updates right away, and switching back works the same way. Your settings carry over.
-
-The Screen Recording permission is tied to the code signature. `build.sh` signs with your first *Apple Development* certificate (a free Apple ID certificate from Xcode works), so the permission survives updates. Ad-hoc builds need it granted again after every update.
+Use the [local installation steps](../README.md#installation) to build and install RayNeoPin. macOS may ask for Screen Recording permission again after an ad-hoc rebuild. To use an existing local code-signing identity, pass its name in `SIGN_ID` when running `build.sh`.
 
 ## Menu and Settings
 
@@ -20,7 +18,7 @@ The menu bar menu keeps the everyday actions: Recenter, Presets, Zoom, Display, 
 | Accuracy | Sensor fusion, temperature compensation, calibrations, experimental drift references |
 | Performance | Smoothing, prediction, frame pacing, idle frame skipping |
 | Shortcuts | Every hotkey |
-| Privacy | Telemetry choice, recordings, and exactly what is recorded |
+| Privacy | Permissions and optional local diagnostics |
 
 ## Display setups
 
