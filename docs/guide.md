@@ -71,9 +71,9 @@ Each side only fills as far as the glasses and the AirPods agree you turned, so 
 
 **Gyro (glasses on a table).** The glasses turn their display off when not worn. RayNeoPin disables the proximity sensor for the duration, so the IMU keeps streaming, then restores it.
 
-1. Choose **Calibrate Gyro (glasses on a table)…**. You hear a tick and a progress window appears on the Mac.
-2. Put the glasses down and don't touch them. It needs about 3 s of stillness and gives up after 90 s.
-3. A chime means done; a low tone means it failed and the previous calibration is kept.
+1. Place the glasses flat on a table with USB-C connected. In **Settings → Head Tracking**, choose **Calibrate 3 s…** or **Calibrate 30 s…**. Use the longer option for slow drift after the glasses have warmed up in use.
+2. Leave the glasses still until the chime. If they move, the countdown restarts. The app gives the attempt up to 90 seconds.
+3. A chime confirms the new calibration was saved. If the attempt times out or the glasses disconnect during sampling, RayNeoPin keeps the previous calibration.
 
 The bias is saved and refined automatically whenever the glasses are at rest.
 

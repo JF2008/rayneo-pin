@@ -71,7 +71,7 @@ If the default SDK cannot compile SwiftUI, see the [SDK selection notes](docs/de
 
 | Calibration | How |
 |---|---|
-| **Gyro** | Glasses on a table, ~3 s of stillness. The proximity sensor is disabled meanwhile so the IMU keeps streaming. Result persisted; refined at every rest. |
+| **Gyro** | In Settings → Head Tracking, choose **Calibrate 3 s…** or **Calibrate 30 s…**. Leave the glasses flat and connected until the chime. The longer option averages more samples for slow drift. |
 | **Turn sensitivity** | ⌃⌥G, one full turn back to the same point, ⌃⌥G. Rejected if the turn wasn't whole. |
 | **FOV** | If the screen slides with your turn, adjust with ⌃⌥L / ⌃⌥K. Default 43° diagonal. |
 
@@ -88,7 +88,7 @@ Off-head (proximity sensor: ~1200 off, 65535 worn) or unplugged: capture, render
 | Symptom | Fix |
 |---|---|
 | Glasses black, permission notice | Privacy & Security › Screen & System Audio Recording › RayNeoPin |
-| Slow sideways drift | Gyro calibration, or Glasses + AirPods |
+| Slow sideways drift | **Calibrate 30 s…** in Head Tracking, or Glasses + AirPods |
 | Screen swims when turning | FOV (⌃⌥L / ⌃⌥K) or turn-sensitivity calibration |
 | AirPods unused | Recenter; check Motion & Fitness access and *Connect to This Mac* |
 | Anything else | Check the developer overlay for live status |

@@ -426,8 +426,11 @@ struct SettingsView: View {
                 ToggleRow(title: "Take the AirPods back when you recenter",
                           detail: "If another device has them, recentering (or putting the glasses on) plays a short sound on them so they come back to this Mac. Otherwise they stay where you use them, and tracking continues with the glasses.",
                           isOn: m.flag("reclaimAirPods"))
-                Row(title: "Gyro", detail: "Put the glasses on a table for 3 s. Fixes most drift.") {
-                    Button("Calibrate…", action: m.run { m.app.calibrate() })
+                Row(title: "Gyro calibration", detail: "Place the glasses on a flat table. Use 30 seconds to average out more sensor noise.") {
+                    HStack {
+                        Button("Calibrate 3 s…", action: m.run { m.app.calibrate() })
+                        Button("Calibrate 30 s…", action: m.run { m.app.calibrateLonger() })
+                    }
                 }
                 ToggleRow(title: "Steady image", detail: m.app.settings.isSteadyFollow
                           ? "Steady Follow continuously compensates small head movements."

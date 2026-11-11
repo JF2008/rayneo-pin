@@ -68,6 +68,55 @@ do {
           "resting glasses learn their own bias while applying a separate temporary reference")
 }
 
+// Table calibration only replaces the bias after a complete, uninterrupted sample window.
+do {
+    let previousBias = SIMD3(0.02, -0.03, 0.01) * deg
+    let actualBias = SIMD3(0.01, 0.02, -0.01) * deg
+    var f = Fusion(bias: previousBias)
+    var tick: UInt32 = 0
+    f.update(acc: g, gyro: actualBias, temperature: 37, tick: tick)
+
+    func feed(_ count: Int, yawOffset: Double = 0, noise: Double = 0.08) {
+        for _ in 0..<count {
+            tick &+= 20
+            let jitter = (tick / 20).isMultiple(of: 2) ? noise : -noise
+            let gyro = actualBias + SIMD3(0, (yawOffset + jitter) * deg, 0)
+            f.update(acc: g, gyro: gyro, temperature: 37, tick: tick)
+        }
+    }
+
+    f.calibrateOnTable(.quick)
+    feed(1500)
+    check(f.state == .ready && f.tableCalibrationSucceeded && simd_length(f.bias - actualBias) < 1e-8,
+          "quick gyro calibration still finishes after 3 seconds of valid samples")
+
+    f.bias = previousBias
+    f.calibrateOnTable(.extended)
+    feed(1500, yawOffset: 0.018)
+    feed(13499, yawOffset: -0.002)
+    let stillMeasuring: Bool
+    if case .calibratingOnTable = f.state { stillMeasuring = true } else { stillMeasuring = false }
+    check(stillMeasuring && !f.tableCalibrationSucceeded && f.bias == previousBias,
+          "extended calibration keeps the previous bias until all 30 seconds are sampled")
+    feed(1, yawOffset: -0.002)
+    check(f.state == .ready && f.tableCalibrationSucceeded && simd_length(f.bias - actualBias) < 1e-8,
+          "extended calibration averages all 15,000 samples and replaces the bias once")
+
+    f.calibrateOnTable(.extended)
+    feed(14500)
+    feed(500, yawOffset: 0.25)
+    check(f.state == .calibratingOnTable(0) && !f.tableCalibrationSucceeded,
+          "extended calibration restarts when a slow movement shifts the gyro average")
+    feed(14500)
+    tick &+= 1_000
+    f.update(acc: g, gyro: actualBias, temperature: 37, tick: tick)
+    check(f.state == .calibratingOnTable(0), "a gap in gyro reports restarts the stillness countdown")
+    feed(500)
+    f.resetAfterDisconnect()
+    check(f.state == .ready && !f.tableCalibrationSucceeded && simd_length(f.bias - actualBias) < 1e-8,
+          "disconnecting mid-calibration preserves the last valid bias and reports no success")
+}
+
 // 2. Both filters keep pitch/roll level while turning, with a pitch-axis bias; Kalman also learns it.
 for mode in [Fusion.Mode.complementary, .kalman] {
     var f = Fusion(bias: .zero)

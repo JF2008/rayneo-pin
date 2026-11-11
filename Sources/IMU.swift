@@ -20,6 +20,11 @@ enum GlassesCommand: UInt8 {
     case proximitySensor = 0x38 // value 0 keeps the glasses awake when not worn, 1 restores
 }
 
+enum GyroCalibrationDuration: Int {
+    case quick = 3
+    case extended = 30
+}
+
 /// Mean and standard deviation of a block of gyro samples.
 struct GyroStats {
     private(set) var n = 0
@@ -193,6 +198,7 @@ struct Fusion {
     var referenceBias = SIMD3<Double>.zero
     var omega = SIMD3<Double>.zero // bias-corrected angular velocity, rad/s
     private(set) var state: State
+    private(set) var tableCalibrationSucceeded = false
     var mode = Mode.complementary
     /// x-io Fusion style: ignore the accelerometer while it disagrees with the estimate by >10°
     /// or isn't ~1 g (you're accelerating), recovering after 3 s.
@@ -213,6 +219,8 @@ struct Fusion {
     private var block = GyroStats()
     private var blocksOK = 0
     private var tableSum = SIMD3<Double>.zero
+    private var tableDuration = GyroCalibrationDuration.quick
+    private var hadBiasBeforeTableCalibration = false
     private(set) var stillTime = 0.0
     private var lpGyro = SIMD3<Double>.zero
     private var lpAcc = SIMD3<Double>.zero
@@ -230,15 +238,40 @@ struct Fusion {
         state = bias == nil ? .calibrating(0) : .ready
     }
 
-    /// Precise calibration: glasses resting on a table for ~3 s.
-    mutating func calibrateOnTable() {
+    /// Average consecutive still blocks of roughly one second each.
+    mutating func calibrateOnTable(_ duration: GyroCalibrationDuration) {
+        hadBiasBeforeTableCalibration = state == .ready
+        tableDuration = duration
+        tableCalibrationSucceeded = false
+        resetCalibrationSamples()
         state = .calibratingOnTable(0)
-        block = GyroStats(); blocksOK = 0; tableSum = .zero
     }
 
-    /// Gives up a table calibration, keeping the previous bias.
-    mutating func cancelCalibration() {
-        if case .calibratingOnTable = state { state = .ready }
+    /// Gives up a table calibration, restoring the previous tracking state and bias.
+    @discardableResult
+    mutating func cancelCalibration() -> Bool {
+        guard case .calibratingOnTable = state else { return false }
+        resetCalibrationSamples()
+        state = hadBiasBeforeTableCalibration ? .ready : .calibrating(0)
+        return true
+    }
+
+    mutating func resetAfterDisconnect() {
+        cancelCalibration()
+        var reset = Fusion(bias: state == .ready ? bias : nil)
+        reset.setMode(mode)
+        reset.strictAccel = strictAccel
+        reset.useTemperature = useTemperature
+        reset.scale = scale
+        reset.temperature = temperature
+        reset.tableCalibrationSucceeded = tableCalibrationSucceeded
+        self = reset
+    }
+
+    private mutating func resetCalibrationSamples() {
+        block = GyroStats()
+        blocksOK = 0
+        tableSum = .zero
     }
 
     mutating func setMode(_ m: Mode) {
@@ -261,7 +294,14 @@ struct Fusion {
         guard tick != lastTick else { return } // the glasses resend the last sample when idle
         var dt = Double(tick &- lastTick) * 1e-4
         lastTick = tick
-        if dt <= 0 || dt > 0.05 { dt = 0.002 }
+        if dt > 0.05 {
+            if case .calibratingOnTable = state {
+                resetCalibrationSamples()
+                state = .calibratingOnTable(0)
+                return
+            }
+            dt = 0.002
+        }
 
         // Temperature: low-passed (the reading is coarse), then the learned slope moves the bias
         // as the glasses warm up, between rest periods.
@@ -284,8 +324,13 @@ struct Fusion {
             if calibrationBlock(gyro, maxSD: 1.0 * Fusion.deg, blocks: 1) { return }
             if state == .ready { temperature.add(temperature: temperatureNow, bias: bias, weight: 3) }
         case .calibratingOnTable:
-            if calibrationBlock(gyro, maxSD: 0.5 * Fusion.deg, blocks: 3) { return }
-            if state == .ready { temperature.add(temperature: temperatureNow, bias: bias, weight: 10) }
+            if calibrationBlock(gyro, maxSD: 0.5 * Fusion.deg, blocks: tableDuration.rawValue) { return }
+            tableCalibrationSucceeded = true
+            lpGyro = bias
+            lpAcc = acc
+            stillTime = 0
+            restSampleTime = 0
+            temperature.add(temperature: temperatureNow, bias: bias, weight: 10)
         case .ready:
             break
         }
@@ -364,12 +409,18 @@ struct Fusion {
         let progress = (Double(blocksOK) + Double(block.n) / 500) / Double(blocks)
         if case .calibrating = state { state = .calibrating(progress) } else { state = .calibratingOnTable(progress) }
         guard block.n >= 500 else { return true }
-        if block.maxSD < maxSD {
+        var still = block.maxSD < maxSD
+        if case .calibratingOnTable = state, tableDuration == .extended, blocksOK > 0 {
+            // A slow change in the average can slip past the variance test within one block.
+            still = still && simd_length(block.mean - tableSum / Double(blocksOK)) < 0.15 * Fusion.deg
+        }
+        if still {
             blocksOK += 1
             tableSum += block.mean
         } else {
-            blocksOK = 0
-            tableSum = .zero
+            resetCalibrationSamples()
+            if case .calibratingOnTable = state { state = .calibratingOnTable(0) }
+            return true
         }
         block = GyroStats()
         if blocksOK >= blocks {
@@ -499,6 +550,7 @@ final class IMU {
         var omega: SIMD3<Double>
         var state: Fusion.State
         var connected: Bool
+        var tableCalibrationSucceeded: Bool
         var ready: Bool { connected && state == .ready }
     }
 
@@ -559,7 +611,8 @@ final class IMU {
 
     func snapshot() -> Snapshot {
         lock.lock(); defer { lock.unlock() }
-        return Snapshot(q: fusion.q, omega: fusion.omega, state: fusion.state, connected: connected)
+        return Snapshot(q: fusion.q, omega: fusion.omega, state: fusion.state, connected: connected,
+                        tableCalibrationSucceeded: fusion.tableCalibrationSucceeded)
     }
 
     /// What the glasses measured at host time `t` (within the last ~30 s).
@@ -644,12 +697,16 @@ final class IMU {
         lock.unlock()
     }
 
-    func calibrateOnTable() {
-        lock.lock(); fusion.calibrateOnTable(); lock.unlock()
+    func calibrateOnTable(_ duration: GyroCalibrationDuration) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard connected else { return false }
+        fusion.calibrateOnTable(duration)
+        return true
     }
 
-    func cancelCalibration() {
-        lock.lock(); fusion.cancelCalibration(); lock.unlock()
+    func cancelCalibration() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return fusion.cancelCalibration()
     }
 
     func send(_ command: GlassesCommand, value: UInt8 = 0) { send(raw: command.rawValue, value: value) }
@@ -674,13 +731,7 @@ final class IMU {
         device = nil
         lock.lock()
         connected = false
-        var f = Fusion(bias: fusion.state == .ready ? fusion.bias : nil)
-        f.setMode(fusion.mode)
-        f.strictAccel = fusion.strictAccel
-        f.useTemperature = fusion.useTemperature
-        f.scale = fusion.scale
-        f.temperature = fusion.temperature
-        fusion = f
+        fusion.resetAfterDisconnect()
         history.removeAll()
         lock.unlock()
     }

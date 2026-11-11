@@ -856,6 +856,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         trackingMenu.addItem(item("Bring AirPods Back to This Mac", #selector(bringBackAirPodsNow)))
         trackingMenu.addItem(.separator())
         trackingMenu.addItem(item("Calibrate Gyro (glasses on a table)…", #selector(calibrate)))
+        trackingMenu.addItem(item("Calibrate Gyro for 30 Seconds…", #selector(calibrateLonger)))
         rebuildAirPodsMenu()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let found = HeadphoneCatalog.paired()
@@ -1208,35 +1209,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     var calibrationTimer: Timer?
 
+    @objc func calibrate() { startGyroCalibration(.quick) }
+    @objc func calibrateLonger() { startGyroCalibration(.extended) }
+
     /// Table calibration. The glasses' proximity sensor turns them off when not worn, so it is
     /// disabled meanwhile; progress is shown on the Mac and signalled with sounds, since nobody is
     /// looking into the glasses.
-    @objc func calibrate() {
+    private func startGyroCalibration(_ duration: GyroCalibrationDuration) {
         guard calibrationTimer == nil else { return }
-        Telemetry.shared.event("table calibration started", time: CACurrentMediaTime())
+        guard imu.calibrateOnTable(duration) else {
+            macCard.show(OverlayState(tone: .warning, icon: "eyeglasses", title: "Connect your glasses",
+                                      message: "Connect the glasses over USB-C to calibrate the gyro."), hideAfter: 5)
+            return
+        }
+        let seconds = duration.rawValue
+        let started = CACurrentMediaTime()
+        Telemetry.shared.event("table calibration started", details: "\(seconds) s", time: started)
         imu.send(.proximitySensor, value: 0)
-        imu.calibrateOnTable()
         NSSound(named: "Tink")?.play()
         let card = { (progress: Double) in
-            OverlayState(tone: .progress, icon: "gyroscope", title: "Calibrating the gyroscope", step: "Hold still",
-                         message: "Put the glasses on a flat surface and don't touch them.", bar: .linear(progress),
-                         detail: "\(Int(progress * 100))%")
+            let remaining = max(1, Int(ceil(Double(seconds) * (1 - progress))))
+            return OverlayState(tone: .progress, icon: "gyroscope", title: "Calibrating the gyroscope", step: "Hold still",
+                                message: "Keep the glasses flat on a table with USB-C connected.", bar: .linear(progress),
+                                detail: "\(remaining) s left")
         }
         macCard.show(card(0))
-        let started = Date()
-        calibrationTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            switch self.imu.snapshot().state {
+        calibrationTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            let snapshot = self.imu.snapshot()
+            switch snapshot.state {
             case .calibratingOnTable(let progress):
-                if Date().timeIntervalSince(started) > 90 {
-                    self.imu.cancelCalibration()
-                    self.finishCalibration(ok: false, detail: "The glasses kept moving. The previous calibration is kept.")
+                if CACurrentMediaTime() - started > 90 {
+                    if self.imu.cancelCalibration() {
+                        self.finishCalibration(ok: false, detail: "Too few still samples. Try again with the glasses flat and connected.")
+                    }
                 } else {
                     self.macCard.show(card(progress))
                 }
-            default:
+            case .ready where snapshot.tableCalibrationSucceeded:
                 let b = self.imu.bias * 180 / .pi
-                self.finishCalibration(ok: true, detail: String(format: "Gyro bias %+.3f, %+.3f, %+.3f °/s", b.x, b.y, b.z))
+                self.finishCalibration(ok: true, detail: String(format: "Gyro bias %+.4f, %+.4f, %+.4f °/s", b.x, b.y, b.z))
+            default:
+                self.finishCalibration(ok: false, detail: "The glasses disconnected during calibration.")
             }
         }
     }
