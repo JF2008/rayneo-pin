@@ -21,10 +21,19 @@ final class Settings {
     private func bool(_ key: String, _ fallback: Bool) -> Bool { d.object(forKey: key) as? Bool ?? fallback }
     private func double(_ key: String, _ fallback: Double) -> Double { d.object(forKey: key) as? Double ?? fallback }
 
-    var zoom: Double { get { double("zoom", 1) } set { d.set(newValue, forKey: "zoom") } }
-    /// Diagonal field of view of the glasses. Wrong values make the screen "swim" when turning.
-    /// 43° is what XRLinuxDriver uses for RayNeo glasses.
-    var fovDiagonal: Double { get { double("fov", 43) } set { d.set(newValue, forKey: "fov") } }
+    var environment: VirtualEnvironment {
+        get { VirtualEnvironment(rawValue: d.string(forKey: "environment") ?? "") ?? .none }
+        set { d.set(newValue.rawValue, forKey: "environment") }
+    }
+
+    var zoomRange: ClosedRange<Double> { (environment == .none ? 0.6 : 0.4)...2.4 }
+    private var zoomKey: String { environment == .none ? "zoom" : "environmentZoom" }
+    var zoom: Double {
+        get { double(zoomKey, environment == .none ? 1 : 0.75) }
+        set { d.set(min(zoomRange.upperBound, max(zoomRange.lowerBound, newValue)), forKey: zoomKey) }
+    }
+    /// Diagonal field of view. Defaults to the Air 4 Pro's specified 46°.
+    var fovDiagonal: Double { get { double("fov", 46) } set { d.set(newValue, forKey: "fov") } }
     // Old "yaw only" mode meant pitch and roll locked.
     var lockYaw: Bool { get { bool("lockYaw", false) } set { d.set(newValue, forKey: "lockYaw") } }
     var lockPitch: Bool { get { bool("lockPitch", d.bool(forKey: "yawOnly")) } set { d.set(newValue, forKey: "lockPitch") } }
@@ -32,7 +41,7 @@ final class Settings {
     var autoRecenter: Bool { get { bool("autoDriftCorrection", false) } set { d.set(newValue, forKey: "autoDriftCorrection") } }
     var steady: Bool { get { bool("steady", true) } set { d.set(newValue, forKey: "steady") } }
     var tracking: TrackingMode {
-        get { TrackingMode(rawValue: d.string(forKey: "tracking") ?? "") ?? (bool("useAirPods", true) ? .both : .glasses) }
+        get { TrackingMode(rawValue: d.string(forKey: "tracking") ?? "") ?? (bool("useAirPods", false) ? .both : .glasses) }
         set { d.set(newValue.rawValue, forKey: "tracking") }
     }
     var sharpness: Double { get { double("sharpness", 0.5) } set { d.set(newValue, forKey: "sharpness") } }
@@ -66,10 +75,10 @@ final class Settings {
 
     /// On/off options added on the test branch, with their defaults.
     static let flagDefaults: [String: Bool] = [
-        "motionSharpen": true, "smartFilter": true, "pixelLock": true, "curved": true,
+        "motionSharpen": true, "smartFilter": true, "pixelLock": true,
         "follow": false, "lookAwayRecenter": false, "doubleTap": true,
         "strictAccel": true, "temperatureComp": true, "airPodsBias": true, "airPodsScale": false,
-        "cameraDrift": false, "typingDrift": false,
+        "cameraDrift": false, "typingDrift": false, "compassCorrection": true,
         "predictFiltered": true, "skipIdle": true, "metalHUD": false, "gammaResample": true, "reclaimAirPods": true, "recenterOnWear": true,
     ]
 
@@ -78,7 +87,7 @@ final class Settings {
 
     /// Multiple-choice options, stored as strings.
     static let choiceDefaults: [String: String] = [
-        "sharpenStyle2": SharpenStyle.unsharp.rawValue, // best in the render lab (new key: resets earlier picks) "smoothing": SmoothingMode.oneEuro.rawValue,
+        "sharpenStyle2": SharpenStyle.unsharp.rawValue, "smoothing": SmoothingMode.oneEuro.rawValue,
         "pacing": FramePacing.metalLink.rawValue, "fusion": Fusion.Mode.complementary.rawValue,
         "warmth": "0", "brightness": "1", "yawGain": "1", "followDeadzone": "20", "predictionTrim": "0",
         "sideScreens": "off",
@@ -92,6 +101,8 @@ final class Settings {
     /// Screen height: degrees above (+) or below (−) eye level.
     var screenPitch: Double { get { double("screenPitch", 0) } set { d.set(newValue, forKey: "screenPitch") } }
 
+    var curved: Bool { get { bool("curved", currentPreset != .pinned) } set { d.set(newValue, forKey: "curved") } }
+
     var gyroScale: SIMD3<Double> {
         get { (d.array(forKey: "gyroScale") as? [Double]).flatMap { $0.count == 3 ? SIMD3($0[0], $0[1], $0[2]) : nil } ?? SIMD3(repeating: 1) }
         set { d.set([newValue.x, newValue.y, newValue.z], forKey: "gyroScale") }
@@ -100,6 +111,11 @@ final class Settings {
     var temperatureModel: TemperatureModel? {
         get { d.data(forKey: "temperatureModel").flatMap { try? JSONDecoder().decode(TemperatureModel.self, from: $0) } }
         set { d.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: "temperatureModel") }
+    }
+
+    var compassCalibration: CompassCalibration? {
+        get { d.data(forKey: "compassCalibration").flatMap { try? JSONDecoder().decode(CompassCalibration.self, from: $0) } }
+        set { d.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: "compassCalibration") }
     }
 
     var fusionMode: Fusion.Mode { Fusion.Mode(rawValue: choice("fusion")) ?? .complementary }
@@ -150,7 +166,7 @@ final class Settings {
         p.motionSharpen = flag("motionSharpen")
         p.smartFilter = flag("smartFilter")
         p.pixelLock = flag("pixelLock")
-        p.curved = flag("curved")
+        p.curved = curved
         p.warmth = number("warmth")
         p.brightness = number("brightness")
         p.follow = flag("follow")
@@ -166,9 +182,12 @@ final class Settings {
         p.airPodsBias = flag("airPodsBias")
         p.airPodsScale = flag("airPodsScale")
         p.cameraDrift = flag("cameraDrift")
+        p.compassCalibration = currentPreset == .pinned && tracking == .glasses && !p.cameraDrift && flag("compassCorrection")
+            ? compassCalibration : nil
         p.typingDrift = canAdjustAnchor && flag("typingDrift")
         p.metalHUD = flag("metalHUD")
         p.telemetry = recordDiagnostics
+        p.environment = environment
     }
 }
 
@@ -198,13 +217,23 @@ func installHotKeys(_ keys: [(Int, () -> Void)]) {
 
 // MARK: - App
 
+@MainActor @discardableResult
+func scheduleMainTimer(every interval: TimeInterval, in mode: RunLoop.Mode = .default,
+                       _ action: @escaping @MainActor (Timer) -> Void) -> Timer {
+    let timer = Timer(timeInterval: interval, repeats: true) { timer in
+        MainActor.assumeIsolated { action(timer) }
+    }
+    RunLoop.main.add(timer, forMode: mode)
+    return timer
+}
+
 enum ScreenPreset: String {
     case pinned = "Pinned"
     case steadyFollow = "Steady Follow"
     case fixedViewHeight = "Fixed View Height"
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let settings = Settings()
     lazy var imu = IMU(savedBias: settings.gyroBias)
     let capture = Capture()
@@ -228,12 +257,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Side screens beside the pinned one (Virtual Display setup), by side (−1 left, +1 right).
     var sideMonitors: [Int: VirtualMonitor] = [:]
     var sideCaptures: [Int: Capture] = [:]
+    private var retiringCaptures: [ObjectIdentifier: Capture] = [:]
     var face: FaceTracker?
     let caretQueue = DispatchQueue(label: "caret", qos: .utility)
     var caretBusy = false
     var lastCaret: CGRect?
     var lastCaretMove = 0.0
-    var wasAsleep = false
+    var wasAsleep = true
+    private(set) var environmentDesktopHidden = false
     var yawScaleStart: Double?
     var cursorSeed: Int?
     var cursorShape: Int?
@@ -242,6 +273,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// SIGTERM skips applicationWillTerminate, which restores the hidden
     /// cursor and puts the glasses back in 2D; route it through a normal quit instead.
     private var termSource: DispatchSourceSignal?
+    private var quitting = false
+    private var waitingForCaptureStop = false
+    private var relaunchAfterExit = false
 
     func applicationDidFinishLaunching(_ note: Notification) {
         signal(SIGTERM, SIG_IGN)
@@ -263,12 +297,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         imu.onConnect = { [weak self] in
             DispatchQueue.main.async {
-                self?.applyPanelMode()
-                if self?.calibrationTimer != nil { self?.imu.send(.proximitySensor, value: 0) }
+                guard let self, !self.quitting else { return }
+                self.applyPanelMode()
+                if self.calibrationTimer != nil { self.imu.send(.proximitySensor, value: 0) }
             }
         }
         imu.start()
-        if settings.tracking != .glasses { headphones.start() }
         buildMenu()
         installHotKeys([
             (kVK_ANSI_R, { [weak self] in self?.recenter() }),
@@ -293,6 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.flip("follow", self.settings.followStyle.title)
             }),
             (kVK_ANSI_G, { [weak self] in self?.calibrateYawScale() }),
+            (kVK_ANSI_H, { [weak self] in self?.toggleEnvironmentDesktop() }),
         ])
         // A fullscreen app on another Space can freeze the capture; re-applying its filter fixes it.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
@@ -302,21 +337,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
-                                               object: nil, queue: .main) { [weak self] _ in self?.screensChanged() }
+                                               object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.screensChanged() }
+        }
         capture.onError = { [weak self] msg in
             NSLog("%@", msg)
             if CGPreflightScreenCaptureAccess() { self?.renderer?.showCard(OverlayState(tone: .warning, icon: "exclamationmark.triangle.fill", title: "Screen capture problem", message: msg), seconds: 8) } else { self?.permissionMissing() }
         }
         capture.ownWindowIDs = {
-            let ids = {
-                NSApp.windows.compactMap { window -> CGWindowID? in
-                    // AppKit can list windows that do not have a window number yet.
-                    let number = window.windowNumber
-                    guard number > 0 else { return nil }
-                    return CGWindowID(exactly: number)
-                }
+            NSApp.windows.compactMap { window -> CGWindowID? in
+                let number = window.windowNumber
+                guard number > 0 else { return nil }
+                return CGWindowID(exactly: number)
             }
-            return Thread.isMainThread ? ids() : DispatchQueue.main.sync(execute: ids)
         }
         capture.onStarted = { [weak self] in
             self?.renderer?.setNotice(nil)
@@ -324,42 +357,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.retryTimer = nil
         }
         // Persist the gyro bias so the next launch starts calibrated.
-        Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.saveBias() }
+        scheduleMainTimer(every: 30) { [weak self] _ in self?.saveBias() }
         // One display-rate timer for the cursor fence and our own cursor on the pinned screen.
-        let cursorTimer = Timer(timeInterval: 1 / 120, repeats: true) { [weak self] _ in
-            guard let self, self.renderer != nil else { return }
+        scheduleMainTimer(every: 1 / 120, in: .common) { [weak self] _ in
+            guard let self, !self.quitting, self.renderer != nil else { return }
             self.fence.check()
-            if !self.wasAsleep { self.updateCursor() }
+            if !self.captureIsResting { self.updateCursor() }
         }
-        RunLoop.main.add(cursorTimer, forMode: .common)
         // The caret, for the typing drift hint (10 Hz, off the main thread: AX calls can block).
-        Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.pollCaret() }
+        scheduleMainTimer(every: 0.1) { [weak self] _ in self?.pollCaret() }
         // Windows that end up on the fenced glasses display would be unreachable: move them out.
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.rescueWindows() }
+        scheduleMainTimer(every: 2) { [weak self] _ in self?.rescueWindows() }
+        scheduleMainTimer(every: 0.2, in: .common) { [weak self] _ in
+            self?.updateRestState()
+        }
         // Display reconfigurations can move our windows without telling us; check every second.
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            // Glasses taken off or unplugged: rest. No capture, no frames, no AirPods motion (their
-            // battery and Bluetooth) until they're worn again. The glasses' IMU keeps streaming,
-            // because it is cheap, it's how the gyro bias is refined while they lie still, and it
-            // carries the wake-up notice. The displays stay as they are, so no window moves.
-            let resting = self.imu.isAsleep || !self.imu.snapshot().connected || Displays.glasses() == nil
-            if resting != self.wasAsleep {
-                self.wasAsleep = resting
-                let captures = [self.capture] + Array(self.sideCaptures.values)
-                Task { for c in captures { await c.setResting(resting) } }
-                self.renderer?.setResting(resting)
-                if self.settings.tracking != .glasses { if resting { self.headphones.stop() } else { self.headphones.start() } }
-                if !resting {
-                    if self.settings.flag("recenterOnWear") { self.recenterWhenSettled() } else { self.bringBackAirPods(automatic: true) }
-                }
-                Telemetry.shared.event(resting ? "resting" : "resumed", time: CACurrentMediaTime())
-                // Taken off (not unplugged): say so on the Mac, briefly.
-                if resting, self.imu.snapshot().connected, Displays.glasses() != nil, self.calibrationTimer == nil {
-                    self.macCard.show(OverlayState(tone: .info, icon: "eyeglasses", title: "Glasses taken off",
-                                                   message: "Paused until you put them back on, to save battery."), hideAfter: 3)
-                }
-            }
+        scheduleMainTimer(every: 1) { [weak self] _ in
+            guard let self, !self.quitting else { return }
             guard let glasses = Displays.glasses() else { return }
             self.renderer?.keepOn(glasses)
             if self.settings.tracking != .glasses, !self.wasAsleep {
@@ -385,7 +399,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if settings.developer && settings.developerOnMac { showDeveloperPanel(true) }
     }
 
+    private func updateRestState() {
+        guard !quitting else { return }
+        let resting = renderer == nil || imu.isAsleep || calibrationTimer != nil || Displays.glasses() == nil
+        guard resting != wasAsleep else { return }
+        wasAsleep = resting
+        updateCaptureResting()
+        renderer?.setResting(resting)
+        if settings.tracking != .glasses {
+            if resting { headphones.stop() } else { headphones.start() }
+        }
+        if !resting {
+            if settings.flag("recenterOnWear") { recenterWhenSettled() } else { bringBackAirPods(automatic: true) }
+        } else if renderer != nil, imu.snapshot().connected, calibrationTimer == nil {
+            macCard.show(OverlayState(tone: .info, icon: "eyeglasses", title: "Glasses taken off",
+                                      message: "Screen sharing paused until you put them back on."), hideAfter: 3)
+        }
+        Telemetry.shared.event(resting ? "resting" : "resumed", time: CACurrentMediaTime())
+    }
+
+    private var captureIsResting: Bool { wasAsleep || environmentDesktopHidden }
+
+    private func updateCaptureResting() {
+        for capture in [capture] + Array(sideCaptures.values) {
+            capture.setResting(captureIsResting)
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !quitting else { return .terminateLater }
+        quitting = true
+        waitingForCaptureStop = true
+        unplugWork?.cancel()
+        resolutionWork?.cancel()
+        retryTimer?.invalidate()
+        retryTimer = nil
+        renderer?.setResting(true)
+        let captures = [capture] + Array(sideCaptures.values) + Array(retiringCaptures.values)
+        for capture in captures { capture.shutDown() }
+
+        // AppKit keeps the main run loop alive so ScreenCaptureKit can complete its stop calls.
+        Task {
+            for capture in captures { await capture.waitForShutdown() }
+            finishQuit(sender)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { self.finishQuit(sender) }
+        return .terminateLater
+    }
+
+    private func finishQuit(_ sender: NSApplication) {
+        guard waitingForCaptureStop else { return }
+        waitingForCaptureStop = false
+        sender.reply(toApplicationShouldTerminate: true)
+    }
+
     func applicationWillTerminate(_ note: Notification) {
+        // Keep the existing escape hatch for hardware cleanup that stalls.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { exit(0) }
+        if relaunchAfterExit { reopenAfterExit() }
         saveBias()
         if Displays.glasses().map({ $0.frame.width >= 3840 }) == true { imu.send(.display2D) } // leave the glasses in 2D
         if calibrationTimer != nil { imu.send(.proximitySensor, value: 1) }
@@ -431,12 +502,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Extra virtual displays left/right of the pinned one, each drawn beside it in the glasses.
     func applySideScreens() {
+        guard !quitting else { return }
         let wanted: Set<Int> = settings.sourceKind != "virtual" || monitor == nil ? [] : [
             "left": [-1], "right": [1], "both": [-1, 1],
         ][settings.sideScreens] ?? []
         for side in sideMonitors.keys where !wanted.contains(side) {
             sideMonitors[side] = nil // releasing it removes the display
-            if let c = sideCaptures.removeValue(forKey: side) { Task { await c.stop() } }
+            retireSideCapture(side)
         }
         for side in wanted where sideMonitors[side] == nil {
             guard let m = VirtualMonitor(name: side < 0 ? "RayNeoPin Left" : "RayNeoPin Right", index: side < 0 ? 1 : 2) else { continue }
@@ -444,25 +516,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let c = Capture()
             c.ownWindowIDs = capture.ownWindowIDs
             sideCaptures[side] = c
-            if wasAsleep { Task { await c.setResting(true) } }
+            c.setResting(captureIsResting)
         }
         renderer?.setSideScreens(sideCaptures.map { ($0.value, $0.key) })
         guard !wanted.isEmpty, let main = monitor else { return }
         // Like the main one, new displays need a moment before they can be configured.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self else { return }
+            guard let self, !self.quitting, self.monitor === main else { return }
             for m in self.sideMonitors.values { m.setMode(width: 1920, height: 1080, hiDPI: false) }
             Displays.arrangeSides(of: main.displayID, left: self.sideMonitors[-1]?.displayID, right: self.sideMonitors[1]?.displayID)
             for (side, c) in self.sideCaptures {
                 guard let m = self.sideMonitors[side] else { continue }
-                Task { await c.start(.display(m.displayID)) }
+                c.start(.display(m.displayID))
             }
         }
     }
 
+    private func retireSideCapture(_ side: Int) {
+        guard let capture = sideCaptures.removeValue(forKey: side) else { return }
+        let id = ObjectIdentifier(capture)
+        retiringCaptures[id] = capture
+        capture.shutDown()
+        Task { [weak self] in
+            await capture.waitForShutdown()
+            self?.retiringCaptures[id] = nil
+        }
+    }
+
     func refreshCaptures() {
-        let captures = [capture] + Array(sideCaptures.values)
-        Task { for c in captures { await c.refreshFilter() } }
+        guard !quitting else { return }
+        for capture in [capture] + Array(sideCaptures.values) {
+            Task { await capture.refreshFilter() }
+        }
     }
 
     private var askedAccessibility = false
@@ -530,14 +615,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The caret's position on the pinned screen, and when it last moved (= you're typing).
     func pollCaret() {
-        guard settings.flag("typingDrift"), settings.allowsAutomaticAnchoring, !wasAsleep,
-              let renderer, !caretBusy, case .display(let id)? = capture.source else { return }
+        guard !quitting, !captureIsResting, settings.flag("typingDrift"), settings.allowsAutomaticAnchoring,
+              renderer != nil, !caretBusy, case .display(let id)? = capture.source else { return }
         caretBusy = true
         caretQueue.async { [weak self] in
             let rect = Caret.rect()
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.caretBusy = false
+                guard !self.quitting, !self.captureIsResting, self.capture.source == .display(id),
+                      let renderer = self.renderer else { return }
                 guard let rect else { renderer.setCaret(nil); return }
                 let now = CACurrentMediaTime()
                 if rect != self.lastCaret { self.lastCaret = rect; self.lastCaretMove = now }
@@ -551,6 +638,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Switches between the display setups (see Settings.sourceKind).
     func applySetup() {
+        guard !quitting else { return }
         if settings.sourceKind == "virtual" {
             // Only while the glasses are plugged in (see syncVirtualDisplays).
             if monitor == nil { if Displays.glasses() != nil { createMonitor() } else { virtualAwaitingGlasses = true } }
@@ -634,16 +722,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard monitor != nil || !sideMonitors.isEmpty, unplugWork == nil else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, Displays.glasses() == nil else { return }
+            guard let self, !self.quitting, Displays.glasses() == nil else { return }
             self.unplugWork = nil
             self.parkedWindows = WindowRescue.park(on: self.virtualDisplayBounds())
             for side in Array(self.sideMonitors.keys) {
                 self.sideMonitors[side] = nil
-                if let c = self.sideCaptures.removeValue(forKey: side) { Task { await c.stop() } }
+                self.retireSideCapture(side)
             }
             self.renderer?.setSideScreens([])
             self.monitor = nil // releasing it removes the display; macOS moves its windows to the Mac
-            Task { await self.capture.stop() }
+            self.capture.clearSource()
             self.virtualAwaitingGlasses = true
             Telemetry.shared.event("glasses unplugged: virtual displays removed", details: "\(self.parkedWindows.count) windows noted", time: CACurrentMediaTime())
             self.macCard.show(OverlayState(tone: .info, icon: "eyeglasses", title: "Glasses disconnected",
@@ -667,6 +755,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Creates/moves the glasses window and (re)starts capture when what we show changed.
     func screensChanged() {
+        guard !quitting else { return }
         syncVirtualDisplays()
         let glasses = Displays.glasses()
         let gid = glasses.map(Displays.id)
@@ -686,16 +775,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             do {
                 let r = try Renderer(screen: glasses, displayID: gid, imu: imu, capture: capture, headphones: headphones,
                                      pacing: settings.pacing, gammaSpace: settings.flag("gammaResample"))
-                r.update { settings.apply(to: &$0) }
+                updateRendererSettings(r)
                 r.setFaceTracker(face)
                 r.setSideScreens(sideCaptures.map { ($0.value, $0.key) })
+                r.setResting(wasAsleep)
                 r.onDeveloperText = { [weak self] text in self?.developerLabel?.stringValue = text }
                 renderer = r
                 seedAirPodsCalibration()
                 // A new window only shows up in ScreenCaptureKit's list a moment later; restart the
                 // capture then so it is excluded.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
-                    if let source = self?.source { Task { await self?.capture.start(source) } }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self, weak r] in
+                    guard let self, let r, self.renderer === r else { return }
+                    self.refreshCaptures()
                 }
                 r.show("RayNeoPin — ⌃⌥R recenter · ⌃⌥I / ⌃⌥O zoom · ⌃⌥Q quit", seconds: 5)
             } catch {
@@ -706,8 +797,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !single, source == nil || source == .display(gid ?? 0) {
             source = Displays.builtin().map { .display($0) } ?? .display(CGMainDisplayID())
         }
+        updateRestState()
         if let source, needsRestart(source) || source != capture.source { // size check first: it records the size
-            Task { await capture.start(source) }
+            capture.start(source)
         }
     }
 
@@ -724,6 +816,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Without Screen Recording permission the glasses would stay black; say so on them and keep checking.
     func permissionMissing() {
+        guard !quitting else { return }
         renderer?.setNotice("Screen Recording permission needed: see the Permissions window on your Mac")
         if !openedSettings {
             openedSettings = true
@@ -731,8 +824,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // A running process never sees the grant, so ask a fresh copy of ourselves and relaunch when it says yes.
         if retryTimer == nil {
-            retryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-                guard let self, AppDelegate.permissionGrantedInFreshProcess() else { return }
+            retryTimer = scheduleMainTimer(every: 2) { [weak self] _ in
+                guard let self, !self.quitting, AppDelegate.permissionGrantedInFreshProcess() else { return }
                 self.retryTimer?.invalidate()
                 self.relaunch()
             }
@@ -751,18 +844,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Starts the installed copy once this process has really exited (an `open` while we still
     /// run would just bring the old version back to the front).
     func relaunch() {
+        guard !quitting else { return }
+        relaunchAfterExit = true
+        NSApp.terminate(nil)
+    }
+
+    private func reopenAfterExit() {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$0\"",
                        Bundle.main.bundlePath, String(getpid())]
         try? p.run()
-        AppDelegate.quit()
     }
 
-    /// Normal quit (restores the cursor, puts the glasses back in 2D), but never hangs: if cleanup
-    /// takes more than 3 s, exit anyway.
     static func quit() {
-        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { exit(0) }
+        (NSApp.delegate as? AppDelegate)?.relaunchAfterExit = false
         NSApp.terminate(nil)
     }
 
@@ -902,7 +998,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Pushes every setting to the renderer, the sensor fusion and the optional references.
     func applyExtras() {
-        renderer?.update { settings.apply(to: &$0) }
+        if let renderer { updateRendererSettings(renderer) }
         if settings.recordDiagnostics { Telemetry.shared.start(info: sessionInfo()) } else { Telemetry.shared.stop() }
         imu.configure(mode: settings.fusionMode, strictAccel: settings.flag("strictAccel"), temperature: settings.flag("temperatureComp"))
         if settings.flag("cameraDrift") {
@@ -920,6 +1016,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if typingHint, !AXIsProcessTrusted() {
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
+        }
+    }
+
+    private func updateRendererSettings(_ renderer: Renderer) {
+        renderer.update {
+            settings.apply(to: &$0)
+            $0.hideDesktop = environmentDesktopHidden
         }
     }
 
@@ -957,12 +1060,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     var settingsWindow: NSWindow?
+    private lazy var settingsModel = SettingsModel(self)
 
     @objc func showPermissions() { PermissionsWindow.show(self) }
 
     @objc func showSettings() {
         if settingsWindow == nil {
-            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(model: SettingsModel(self))))
+            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(model: settingsModel)))
             w.title = "RayNeoPin Settings"
             // Sidebar up to the top edge, traffic lights over it (Magnet / System Settings style).
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
@@ -986,6 +1090,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func setDeveloper(_ on: Bool) { if on != settings.developer { toggleDeveloper() } }
     func setDeveloperOnMac(_ on: Bool) { if on != settings.developerOnMac { toggleDeveloperOnMac() } }
 
+    func chooseEnvironment(_ environment: VirtualEnvironment) {
+        guard !quitting, environment != settings.environment else { return }
+        settings.environment = environment
+        if environment == .none { environmentDesktopHidden = false }
+        if let renderer { updateRendererSettings(renderer) }
+        updateCaptureResting()
+        if environment != .none { renderer?.recenter() }
+        if settings.resolution == .crisp || settings.resolution == .crispRetina { applyResolutionSoon() }
+        settingsModel.objectWillChange.send()
+    }
+
+    func setEnvironmentDesktopHidden(_ hidden: Bool) {
+        guard !quitting, settings.environment != .none, hidden != environmentDesktopHidden else { return }
+        environmentDesktopHidden = hidden
+        renderer?.update { $0.hideDesktop = hidden }
+        updateCaptureResting()
+        settingsModel.objectWillChange.send()
+    }
+
+    private func toggleEnvironmentDesktop() {
+        setEnvironmentDesktopHidden(!environmentDesktopHidden)
+    }
+
     @objc func useCrispRetina() {
         settings.resolution = .crispRetina
         if settings.sourceKind != "virtual" {
@@ -1007,7 +1134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderer?.recenter()
         let message: String
         switch preset {
-        case .pinned: message = "The screen stays fixed in space."
+        case .pinned: message = "The screen stays fixed at this angle."
         case .steadyFollow: message = "The screen softens small shakes and gently follows your turns."
         case .fixedViewHeight: message = "The screen keeps its height in your view as you look up or down."
         }
@@ -1032,7 +1159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSSound(named: "Tink")?.play()
             Telemetry.shared.event("turn calibration started", time: CACurrentMediaTime())
             // Live card: how far you've turned so far.
-            yawScaleTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            yawScaleTimer = scheduleMainTimer(every: 0.1) { [weak self] _ in
                 guard let self, let start = self.yawScaleStart else { return }
                 let turned = abs(degrees(self.imu.turned - start))
                 self.renderer?.showCard(OverlayState(tone: .progress, icon: "arrow.triangle.2.circlepath", title: "Calibrating turn sensitivity",
@@ -1121,6 +1248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @MainActor func refreshSources() async {
+        guard !quitting else { return }
         sourceMenu.removeAllItems()
         for (kind, title) in [("glasses", "Glasses Screen"), ("ultrawide", "Glasses Screen Ultrawide (32:9)"),
                               ("virtual", "Virtual Display")] {
@@ -1168,7 +1296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default: break
         }
         applySetup()
-        if let source { Task { await capture.start(source) } }
+        if let source { capture.start(source) }
         renderer?.recenter()
     }
 
@@ -1177,7 +1305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard kind != settings.sourceKind else { return }
         settings.sourceKind = kind
         applySetup()
-        if let source { Task { await capture.start(source) } }
+        if let source { capture.start(source) }
         renderer?.recenter()
     }
 
@@ -1208,6 +1336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     var calibrationTimer: Timer?
+    private var compassCalibrationTimer: Timer?
 
     @objc func calibrate() { startGyroCalibration(.quick) }
     @objc func calibrateLonger() { startGyroCalibration(.extended) }
@@ -1216,7 +1345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// disabled meanwhile; progress is shown on the Mac and signalled with sounds, since nobody is
     /// looking into the glasses.
     private func startGyroCalibration(_ duration: GyroCalibrationDuration) {
-        guard calibrationTimer == nil else { return }
+        guard calibrationTimer == nil, compassCalibrationTimer == nil else { return }
         guard imu.calibrateOnTable(duration) else {
             macCard.show(OverlayState(tone: .warning, icon: "eyeglasses", title: "Connect your glasses",
                                       message: "Connect the glasses over USB-C to calibrate the gyro."), hideAfter: 5)
@@ -1234,7 +1363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                 detail: "\(remaining) s left")
         }
         macCard.show(card(0))
-        calibrationTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] timer in
+        calibrationTimer = scheduleMainTimer(every: 0.25) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             let snapshot = self.imu.snapshot()
             switch snapshot.state {
@@ -1253,6 +1382,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.finishCalibration(ok: false, detail: "The glasses disconnected during calibration.")
             }
         }
+        updateRestState()
     }
 
     func finishCalibration(ok: Bool, detail: String) {
@@ -1267,6 +1397,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                  bar: ok ? .linear(1) : .none)
         macCard.show(state, hideAfter: 5)
         renderer?.showCard(state, seconds: 5)
+    }
+
+    func calibrateCompass() {
+        guard calibrationTimer == nil, compassCalibrationTimer == nil else { return }
+        guard imu.snapshot().ready, !imu.isAsleep else {
+            macCard.show(OverlayState(tone: .warning, icon: "eyeglasses", title: "Put on your glasses",
+                                      message: "Connect and wear the glasses to calibrate the compass."), hideAfter: 5)
+            return
+        }
+        let duration = 20.0
+        let started = CACurrentMediaTime()
+        var samples = CompassCalibrator()
+        var lastSecondsLeft: Int?
+        var lastSampleTick: UInt32?
+        compassCalibrationTimer = scheduleMainTimer(every: 0.05) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            let snapshot = self.imu.snapshot()
+            let elapsed = CACurrentMediaTime() - started
+            let active = snapshot.ready && !self.imu.isAsleep
+            if active, elapsed < duration {
+                if let tick = snapshot.tick, tick != lastSampleTick, simd_length(snapshot.omega) < .pi * 100 / 180 {
+                    samples.add(snapshot.magnetic, pose: snapshot.q)
+                    lastSampleTick = tick
+                }
+                let secondsLeft = Int(ceil(duration - elapsed))
+                if secondsLeft != lastSecondsLeft {
+                    lastSecondsLeft = secondsLeft
+                    let state = OverlayState(tone: .progress, icon: "location.north.line", title: "Calibrating the compass",
+                                             message: "Stay seated. Slowly look left, right, up and down.", bar: .linear(elapsed / duration),
+                                             detail: "\(secondsLeft) s left")
+                    self.macCard.show(state)
+                    self.renderer?.showCard(state, seconds: 1.5)
+                }
+                return
+            }
+
+            timer.invalidate()
+            self.compassCalibrationTimer = nil
+            let result = active ? samples.calibration() : nil
+            if let result {
+                self.settings.compassCalibration = result
+                self.applyExtras()
+            }
+            let state = OverlayState(tone: result == nil ? .warning : .success, icon: "location.north.line",
+                                     title: result == nil ? "Compass calibration incomplete" : "Compass calibrated",
+                                     message: result == nil ? "Stay in one spot and make wider, slower turns when you try again."
+                                                            : "Pinned can now correct sideways drift in Glasses Only.")
+            self.macCard.show(state, hideAfter: 5)
+            self.renderer?.showCard(state, seconds: 5)
+        }
     }
 
     /// The message card on the Mac's own screen (same design as in the glasses).
@@ -1352,7 +1532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settleTimer?.invalidate()
         let start = CACurrentMediaTime()
         var calmSince: Double?
-        settleTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
+        settleTimer = scheduleMainTimer(every: 0.05) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             let now = CACurrentMediaTime()
             if self.wasAsleep { timer.invalidate(); return } // taken off again
@@ -1481,11 +1661,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func zoomReset() { zoom(1 / settings.zoom) }
 
     func zoom(_ k: Double) {
-        settings.zoom = min(2.4, max(0.6, settings.zoom * k))
+        settings.zoom *= k
         let z = settings.zoom
         renderer?.update { $0.zoom = z }
         renderer?.show(String(format: "Zoom %.0f%%", z * 100), seconds: 1, icon: "plus.magnifyingglass")
         if settings.resolution == .crisp || settings.resolution == .crispRetina { applyResolutionSoon() }
+        settingsModel.objectWillChange.send()
     }
 
     func fov(_ delta: Double) {

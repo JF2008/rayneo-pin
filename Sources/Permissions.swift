@@ -122,7 +122,7 @@ enum Permission: String, CaseIterable, Identifiable {
     }
 
     /// Asks with the system prompt where there is one, and opens the pane where the switch lives.
-    func request(_ app: AppDelegate) {
+    @MainActor func request(_ app: AppDelegate) {
         switch self {
         case .screenRecording:
             CGRequestScreenCaptureAccess()
@@ -183,7 +183,7 @@ enum Permission: String, CaseIterable, Identifiable {
     }
 }
 
-final class PermissionsModel: ObservableObject {
+@MainActor final class PermissionsModel: ObservableObject {
     unowned let app: AppDelegate
     @Published var statuses: [Permission: Permission.Status] = [:]
     private var timer: Timer?
@@ -208,7 +208,7 @@ final class PermissionsModel: ObservableObject {
     func watch(_ on: Bool) {
         timer?.invalidate()
         guard Bundle.main.bundleIdentifier != nil else { return }
-        timer = on ? Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.refresh() } : nil
+        timer = on ? scheduleMainTimer(every: 1.5) { [weak self] _ in self?.refresh() } : nil
     }
 }
 
@@ -293,7 +293,7 @@ struct AppDragTile: View {
 }
 
 /// The standalone window, on the Mac's own screen.
-enum PermissionsWindow {
+@MainActor enum PermissionsWindow {
     private static var window: NSWindow?
 
     static func show(_ app: AppDelegate) {

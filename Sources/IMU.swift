@@ -3,6 +3,7 @@
 // Protocol (from verncat/RayNeo-Air-3S-Pro-OpenVR, verified on an Air 4 Pro):
 // host->glasses frames start with 0x66, glasses->host with 0x99. IMU frames are type 0x65:
 // accel float[3] m/s² @4, gyro float[3] deg/s @16, temperature float @28, tick uint32 @40 (100 µs).
+// The magnetometer's three floats are at 32, 36, and 52.
 
 import Foundation
 import IOKit.hid
@@ -44,7 +45,7 @@ struct GyroStats {
 /// calibration (SlimeVR-style temperature compensation). MEMS gyro bias moves roughly linearly with
 /// temperature, and the glasses warm up by a few °C in the first minutes of use.
 struct TemperatureModel: Codable {
-    struct Bin: Codable { var t: Double; var b: [Double]; var w: Double }
+    struct Bin: Codable { var t: Double; var b: SIMD3<Double>; var w: Double }
     /// 0.5 °C bins of averaged bias (rad/s).
     private(set) var bins: [Int: Bin] = [:]
 
@@ -54,35 +55,48 @@ struct TemperatureModel: Codable {
     mutating func add(temperature t: Double, bias: SIMD3<Double>, weight: Double) {
         guard t > 0, t < 80 else { return }
         let k = Int((t * 2).rounded())
-        var bin = bins[k] ?? Bin(t: t, b: [bias.x, bias.y, bias.z], w: 0)
+        var bin = bins[k] ?? Bin(t: t, b: bias, w: 0)
         let a = weight / (min(bin.w, 50 - weight) + weight)
         bin.t += (t - bin.t) * a
-        for i in 0..<3 { bin.b[i] += (bias[i] - bin.b[i]) * a }
+        bin.b += (bias - bin.b) * a
         bin.w = min(bin.w + weight, 50)
         bins[k] = bin
     }
 
-    /// d(bias)/d(°C), from a weighted line fit over the bins; nil until they span 1.5 °C.
+    /// Median slope between well-separated temperature bins, weighted by the less observed
+    /// endpoint. One rest period contaminated by slow movement must not tilt the whole model.
     var slope: SIMD3<Double>? {
         let list = Array(bins.values)
-        guard list.count >= 2, let lo = list.map(\.t).min(), let hi = list.map(\.t).max(), hi - lo >= 1.5 else { return nil }
-        let tm = list.reduce(0) { $0 + $1.t * $1.w } / list.reduce(0) { $0 + $1.w }
-        var s = SIMD3<Double>.zero
-        var tt = 0.0
-        for b in list {
-            let dt = b.t - tm
-            tt += b.w * dt * dt
-            for i in 0..<3 { s[i] += b.w * dt * b.b[i] }
+        var pairs: [(slope: SIMD3<Double>, weight: Double)] = []
+        for (i, a) in list.enumerated() {
+            for b in list.dropFirst(i + 1) {
+                let dt = b.t - a.t
+                guard abs(dt) >= 1.5 else { continue }
+                pairs.append(((b.b - a.b) / dt, min(a.w, b.w, 10)))
+            }
         }
-        guard tt > 0 else { return nil }
+        guard !pairs.isEmpty else { return nil }
+        let halfway = pairs.reduce(0.0) { $0 + $1.weight } * 0.5
+        var result = SIMD3<Double>.zero
+        for axis in 0..<3 {
+            pairs.sort { $0.slope[axis] < $1.slope[axis] }
+            var weight = 0.0
+            for pair in pairs {
+                weight += pair.weight
+                if weight >= halfway { result[axis] = pair.slope[axis]; break }
+            }
+        }
         let limit = 0.05 * .pi / 180 // °/s per °C; anything steeper is a bad fit
-        return (s / tt).clamped(lowerBound: SIMD3(repeating: -limit), upperBound: SIMD3(repeating: limit))
+        return result.clamped(lowerBound: SIMD3(repeating: -limit), upperBound: SIMD3(repeating: limit))
     }
 
-    var span: Double {
+    var range: ClosedRange<Double>? {
         let ts = bins.values.map(\.t)
-        return (ts.max() ?? 0) - (ts.min() ?? 0)
+        guard let lo = ts.min(), let hi = ts.max() else { return nil }
+        return lo...hi
     }
+
+    var span: Double { range.map { $0.upperBound - $0.lowerBound } ?? 0 }
 }
 
 /// Small dense matrices for the Kalman filter (row-major).
@@ -205,7 +219,9 @@ struct Fusion {
     var strictAccel = true
     /// Per-axis gyro sensitivity correction (1 = as reported).
     var scale = SIMD3<Double>(repeating: 1)
-    var temperature = TemperatureModel()
+    var temperature = TemperatureModel() {
+        didSet { temperatureFitNeedsUpdate = true }
+    }
     var useTemperature = true
     private(set) var accelRejected = false
     /// World yaw turned since start (unwrapped, rad), for the full-circle scale calibration.
@@ -227,7 +243,9 @@ struct Fusion {
     private var lpTemp: Double?
     private var restSampleTime = 0.0
     private var rejectTime = 0.0
-    private var slope: SIMD3<Double>?
+    private(set) var temperatureSlope: SIMD3<Double>?
+    private var learnedTemperatureRange: ClosedRange<Double>?
+    private var temperatureFitNeedsUpdate = true
     private var slopeAge = 0.0
     private var kalman = BiasKalman()
     private let kp = 0.5
@@ -311,10 +329,20 @@ struct Fusion {
             lpTemp = now
             temperatureNow = now
             slopeAge += dt
-            if slopeAge > 1 { slopeAge = 0; slope = temperature.slope }
-            if useTemperature, let slope, state == .ready {
-                bias += slope * (now - prev)
-                temperatureShift += slope * (now - prev)
+            if slopeAge > 1 {
+                slopeAge = 0
+                if temperatureFitNeedsUpdate {
+                    temperatureSlope = temperature.slope
+                    learnedTemperatureRange = temperature.range
+                    temperatureFitNeedsUpdate = false
+                }
+            }
+            if useTemperature, let slope = temperatureSlope, let range = learnedTemperatureRange, state == .ready {
+                let before = min(max(prev, range.lowerBound), range.upperBound)
+                let after = min(max(now, range.lowerBound), range.upperBound)
+                let change = slope * (after - before)
+                bias += change
+                temperatureShift += change
             }
         }
 
@@ -521,11 +549,44 @@ struct TapDetector {
     }
 }
 
+/// Require fresh proximity readings before showing a captured screen in the glasses.
+struct GlassesWear {
+    private(set) var worn = false
+    private var lastWornReading = -Double.infinity
+    private var changeSince: Double?
+
+    func isWorn(at time: Double) -> Bool {
+        worn && time - lastWornReading <= 1
+    }
+
+    mutating func observe(_ proximity: Double, at time: Double) {
+        guard proximity.isFinite else { changeSince = nil; return }
+        // Air 4 Pro commonly reports >15000 when worn and <2000 on a table.
+        let wantWorn = proximity > 10_000
+        if wantWorn {
+            // After a gap, require a fresh confirmation before resuming.
+            if time - lastWornReading > 1 { self = GlassesWear() }
+            lastWornReading = time
+        }
+        guard wantWorn || (0..<5_000).contains(proximity), wantWorn != worn else {
+            changeSince = nil
+            return
+        }
+        let since = changeSince ?? time
+        changeSince = since
+        if time - since >= 0.3 {
+            worn = wantWorn
+            changeSince = nil
+        }
+    }
+}
+
 final class IMU {
     /// Raw sensor values for the developer overlay.
     struct Raw {
         var acc = SIMD3<Double>.zero // m/s²
         var gyro = SIMD3<Double>.zero // rad/s, before bias removal
+        var magnetic = SIMD3<Double>.zero // magnetometer rotated into the gyro's frame
         var temperature = 0.0 // °C
         var rate = 0.0 // unique samples per second
         var bias = SIMD3<Double>.zero
@@ -533,7 +594,7 @@ final class IMU {
         var proximity = 0.0 // proximity sensor reading
         var light = 0.0 // float at offset 48: unknown, possibly the ambient light sensor
         var asleep = false // display off because the glasses aren't worn (firmware notice; not every model sends it)
-        var worn = true // from the proximity sensor
+        var worn = false // from the proximity sensor
         var scale = SIMD3<Double>(repeating: 1)
         var accelRejected = false
         var temperatureSlope: SIMD3<Double>?
@@ -548,6 +609,8 @@ final class IMU {
     struct Snapshot {
         var q: simd_quatd
         var omega: SIMD3<Double>
+        var magnetic: SIMD3<Double>
+        var tick: UInt32?
         var state: Fusion.State
         var connected: Bool
         var tableCalibrationSucceeded: Bool
@@ -568,6 +631,8 @@ final class IMU {
     private var lastSample = Date.distantPast
     private(set) var samples = 0
     private var raw = Raw()
+    private var wear = GlassesWear()
+    private var lastSensorTick: UInt32?
     private var history = PoseHistory(capacity: 15000) // ~30 s at 500 Hz: AirPods calibration re-pairs old motion
     private var rateCount = 0
     private var rateStart = Date()
@@ -611,7 +676,7 @@ final class IMU {
 
     func snapshot() -> Snapshot {
         lock.lock(); defer { lock.unlock() }
-        return Snapshot(q: fusion.q, omega: fusion.omega, state: fusion.state, connected: connected,
+        return Snapshot(q: fusion.q, omega: fusion.omega, magnetic: raw.magnetic, tick: lastSensorTick, state: fusion.state, connected: connected,
                         tableCalibrationSucceeded: fusion.tableCalibrationSucceeded)
     }
 
@@ -624,11 +689,12 @@ final class IMU {
     func rawSnapshot() -> Raw {
         lock.lock(); defer { lock.unlock() }
         var r = raw
+        r.worn = wear.isWorn(at: CACurrentMediaTime())
         r.bias = fusion.bias
         r.stillTime = fusion.stillTime
         r.scale = fusion.scale
         r.accelRejected = fusion.accelRejected
-        r.temperatureSlope = fusion.temperature.slope
+        r.temperatureSlope = fusion.temperatureSlope
         r.temperatureSpan = fusion.temperature.span
         r.temperatureShift = fusion.temperatureShift
         r.tapJerk = taps.peakJerk
@@ -640,24 +706,7 @@ final class IMU {
     /// Not worn: by the firmware's sleep notice or the proximity sensor.
     var isAsleep: Bool {
         lock.lock(); defer { lock.unlock() }
-        return raw.asleep || !raw.worn
-    }
-
-    private var proximityChange: Double?
-
-    /// Air 4 Pro readings vary with fit. Values around 15000–16000 can be worn, while table
-    /// readings are typically below 2000. Use separate thresholds and wait through brief changes.
-    /// A reading of 0 (sensor disabled, or a model without it) changes nothing. Called under `lock`.
-    private func updateWorn(_ p: Double, _ t: Double) {
-        let wantWorn: Bool
-        if p > 10000 { wantWorn = true } else if p > 300, p < 5000 { wantWorn = false } else { proximityChange = nil; return }
-        guard wantWorn != raw.worn else { proximityChange = nil; return }
-        let since = proximityChange ?? t
-        proximityChange = since
-        if t - since >= (wantWorn ? 0.3 : 1.5) {
-            raw.worn = wantWorn
-            proximityChange = nil
-        }
+        return !connected || raw.asleep || !wear.isWorn(at: CACurrentMediaTime())
     }
 
     var bias: SIMD3<Double> {
@@ -731,6 +780,9 @@ final class IMU {
         device = nil
         lock.lock()
         connected = false
+        wear = GlassesWear()
+        lastSensorTick = nil
+        raw.asleep = false
         fusion.resetAfterDisconnect()
         history.removeAll()
         lock.unlock()
@@ -774,9 +826,17 @@ final class IMU {
             let hostTime = CACurrentMediaTime()
             lock.lock()
             let proximity = f(44)
-            updateWorn(proximity, hostTime)
+            if lastSensorTick != tick {
+                lastSensorTick = tick
+                // Keep the field paired with the gyro pose from this hardware sample.
+                // The magnetometer board is rotated 90° from the accel/gyro axes.
+                self.raw.magnetic = SIMD3(f(36), -f(32), f(52))
+                wear.observe(proximity, at: hostTime)
+                // Some firmware omits the wake acknowledgement.
+                if wear.worn { self.raw.asleep = false }
+            }
             fusion.update(acc: acc, gyro: gyro, temperature: f(28), tick: tick,
-                          allowRestBias: !self.raw.worn && proximity > 300 && proximity < 5000)
+                          allowRestBias: !wear.worn && proximity > 300 && proximity < 5000)
             // Resting (not worn): 10 rows a second are enough to follow the bias and cooling.
             if Telemetry.shared.enabled, !self.raw.asleep || hostTime - lastRestLog >= 0.1 {
                 if self.raw.asleep { lastRestLog = hostTime }
@@ -800,7 +860,10 @@ final class IMU {
             let hex = (0..<32).map { String(format: "%02X", r[$0]) }.joined(separator: " ")
             lock.lock(); raw.lastAck = hex; lock.unlock()
             if r[8] == 0x41 {
-                lock.lock(); raw.asleep = true; lock.unlock()
+                lock.lock()
+                raw.asleep = true
+                wear = GlassesWear()
+                lock.unlock()
             } else if r[8] == 0x42 {
                 lock.lock(); raw.asleep = false; lock.unlock()
                 send(.imuOn)

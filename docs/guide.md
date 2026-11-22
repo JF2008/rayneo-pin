@@ -12,6 +12,7 @@ The menu bar menu keeps the everyday actions: Recenter, Presets, Zoom, Display, 
 |---|---|
 | General | Live status, quick actions, open at login, developer mode |
 | Display | Setup, resolution, side screens, zoom, FOV, curved screen, warmth and brightness |
+| Virtual Environments | Choose a scene, resize the desktop, and hide the desktop while looking around |
 | Text Clarity | Sharpening style and strength, sampling, pixel lock |
 | Head Tracking | Sensor source, AirPods and their calibration progress |
 | Anchoring | Lock axes, Smooth Follow, recentering, double tap, screen height |
@@ -24,7 +25,7 @@ Choose **Preset → Steady Follow** or press **⌃⌥2** for a screen that softe
 
 Under **Anchoring**, the **Follow style** setting selects Steady Follow or Smooth Follow. The dead zone applies to Smooth Follow. Steady Follow manages its own motion filtering and disables competing recentering and pixel snapping controls while active. **⌃⌥F** toggles the selected follow style.
 
-Choose **Preset → Pinned** or press **⌃⌥1** to hold the screen at the angle you set with Recenter. Pinned uses gyro motion compensation with **Steady image** on. The options that move the anchor toward your gaze or typing apply in other modes.
+Choose **Preset → Pinned** or press **⌃⌥1**, then look at where you want the screen and press **⌃⌥R**. Pinned holds the screen at that angle. It starts flat by default. In **Settings → Display**, turn on **Curve ultrawide screens** to bend a screen with a 21:9 aspect ratio or wider. The curved screen stays pinned. **Settings → Head Tracking → Steady image** enables extra gyro compensation for small head movements and is on by default. Pinned estimates the small change in eye position when you turn your head about your neck. Leaning or moving your whole body requires recentering because the glasses provide rotation tracking.
 
 ## Display setups
 
@@ -46,14 +47,24 @@ Choose a setup under **Display**.
 
   Picking a resolution switches to this setup.
 
+## Virtual environments
+
+Choose a scene in **Settings → Virtual Environments**. **Moonveil Grove** is a forest clearing with a gateway to a mountain kingdom. **Orbital Observatory** is a station with a view of a ringed planet. Both are 16K panoramas. **Lakeside Night** is an 8K photograph.
+
+Turn your head to explore the scene. Recentering the desktop keeps its orientation independent of the landscape. Use **Desktop size** or **⌃⌥I / ⌃⌥O** to resize the floating display. RayNeoPin remembers the size separately from your normal desktop zoom.
+
+Use **Hide desktop** or **⌃⌥H** to pause capture and see the scene by itself. Press **⌃⌥H** again to bring your desktop back. Choose **Turn Off** to exit the environment.
+
+Lakeside Night is by Greg Zaal and Jarod Guest (CC0). Moonveil Grove uses Greg Zaal’s Mossy Forest photograph (CC0). The star field in Orbital Observatory is from the NASA/Goddard Space Flight Center Scientific Visualization Studio.
+
 ## Head tracking
 
 Choose under **Head Tracking**.
 
 | Source | Use |
 |---|---|
-| **Glasses + AirPods** (recommended) | The glasses' IMU (500 Hz, wired) for motion, and the AirPods' heading to cancel yaw drift |
-| **Glasses Only** | No AirPods |
+| **Glasses Only** (default) | The glasses’ wired IMU for motion, with calibrated compass correction in Pinned |
+| **Glasses + AirPods** | The glasses’ wired IMU for motion, with AirPods heading to reduce yaw drift |
 | **AirPods Only** | The AirPods' attitude only. Higher latency (~25 Hz over Bluetooth), extrapolated to the display time |
 
 **AirPods** lists your paired headphones with their model and head-tracking support. Head tracking works on AirPods Pro (all), AirPods 3 and 4, AirPods Max and Beats Fit Pro. Picking one connects it and makes it the sound output, because CoreMotion follows the current output.
@@ -69,6 +80,8 @@ Each side only fills as far as the glasses and the AirPods agree you turned, so 
 
 ## Calibration
 
+**Compass.** In **Settings → Head Tracking**, choose **Calibrate Compass…** while wearing the glasses. Stay in one spot and look slowly left, right, up and down over the 20-second countdown. In **Pinned** with **Glasses Only**, the app compares the compass and gyro before correcting slow sideways drift. If the magnetic field turns while the glasses are still, the screen keeps its heading. Looking away and back briefly preserves verified drift correction. Recenter to choose a new pin. Existing compass and gyro calibrations work with this tracking.
+
 **Gyro (glasses on a table).** The glasses turn their display off when not worn. RayNeoPin disables the proximity sensor for the duration, so the IMU keeps streaming, then restores it.
 
 1. Place the glasses flat on a table with USB-C connected. In **Settings → Head Tracking**, choose **Calibrate 3 s…** or **Calibrate 30 s…**. Use the longer option for slow drift after the glasses have warmed up in use.
@@ -79,4 +92,4 @@ The bias is saved and refined automatically whenever the glasses are at rest.
 
 **Turn sensitivity (⌃⌥G).** Look at something, press ⌃⌥G, turn around once, look at it again and press ⌃⌥G. It refuses if the turn wasn't whole.
 
-**FOV.** If the screen slides in the direction you turn instead of staying put, adjust with ⌃⌥L / ⌃⌥K. The default is 43° diagonal.
+**FOV.** If the screen slides with your turn, adjust with ⌃⌥L / ⌃⌥K. The Air 4 Pro default is 46° diagonal.

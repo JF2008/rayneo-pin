@@ -12,6 +12,26 @@ func check(_ ok: Bool, _ what: String) {
 let deg = Double.pi / 180
 let g = SIMD3<Double>(0, 9.81, 0)
 
+do {
+    var wear = GlassesWear()
+    check(!wear.isWorn(at: 0), "screen capture starts in the resting state")
+    wear.observe(1200, at: 0)
+    wear.observe(1200, at: 0.5)
+    check(!wear.isWorn(at: 0.5), "glasses on a table do not enable capture")
+    wear.observe(16_000, at: 1)
+    check(!wear.isWorn(at: 1.1), "a single proximity spike cannot enable capture")
+    wear.observe(16_000, at: 1.31)
+    check(wear.isWorn(at: 1.31), "confirmed wear enables capture")
+    wear.observe(1200, at: 1.5)
+    wear.observe(1200, at: 1.81)
+    check(!wear.isWorn(at: 1.81), "taking the glasses off disables capture")
+    wear.observe(16_000, at: 2)
+    wear.observe(16_000, at: 2.31)
+    check(wear.isWorn(at: 2.31) && !wear.isWorn(at: 3.32), "missing sensor updates disable capture")
+    wear.observe(16_000, at: 3.4)
+    check(!wear.isWorn(at: 3.4), "capture requires fresh wear confirmation after a sensor gap")
+}
+
 /// Feeds `seconds` of 500 Hz samples for a true orientation path; returns the last true orientation.
 @discardableResult
 func simulate(_ f: inout Fusion, seconds: Double, bias: SIMD3<Double>, temperature: (Double) -> Double = { _ in 30 },
@@ -170,6 +190,29 @@ do {
         t0 += 1
     }
     check(abs(f.bias.y / deg - 0.16) < 0.015, String(format: "bias tracked warming without rest: %.3f °/s (true 0.160)", f.bias.y / deg))
+}
+
+// A single table-rest bin can contain motion. It must not manufacture a yaw rate for
+// the entire warm-up, including temperatures the glasses have never calibrated.
+do {
+    let previousModel = try! JSONDecoder().decode(TemperatureModel.self, from: Data("""
+        {"bins":{"60":{"t":30,"b":[0,0,0],"w":10},"66":{"t":33,"b":[0,0.0003,0],"w":10}}}
+        """.utf8))
+    check(abs((previousModel.slope?.y ?? 0) - 0.0001) < 1e-9, "existing temperature bins retain their measured gyro offsets")
+    var model = TemperatureModel()
+    for t in 30...40 {
+        let yawBias = t == 32 ? 0.33 : 0.01 * Double(t - 30)
+        model.add(temperature: Double(t), bias: SIMD3(0, yawBias * deg, 0), weight: 10)
+    }
+    check(abs((model.slope?.y ?? 0) / deg - 0.01) < 1e-6,
+          "an outlying temperature bin does not steer the warm-up estimate")
+    var fusion = Fusion(bias: .zero)
+    fusion.temperature = model
+    for i in 0...50_000 {
+        let t = 40.0 + min(Double(i) / 2_500, 12)
+        fusion.update(acc: g, gyro: .zero, temperature: t, tick: UInt32(i * 20), allowRestBias: false)
+    }
+    check(fusion.bias == .zero, "warming outside the measured range cannot introduce a new gyro bias")
 }
 
 // 5. Double tap: two sharp taps detected; a fast but smooth head turn is not.
@@ -554,6 +597,28 @@ do {
     let defaults = UserDefaults(suiteName: domain)!
     defer { defaults.removePersistentDomain(forName: domain) }
     let settings = Settings(defaults: defaults)
+    var params = Renderer.Params()
+    settings.apply(to: &params)
+    check(settings.currentPreset == .pinned && params.tracking == .glasses && params.fovDiagonal == 46
+          && params.compensatesMotion && settings.highRefresh && settings.pacing == .metalLink,
+          "new settings default to Pinned, 46° and low-latency 120 Hz with glasses tracking")
+    check(params.smartFilter && params.motionSharpen && settings.flag("gammaResample") && settings.flag("compassCorrection")
+          && settings.flag("strictAccel") && settings.flag("temperatureComp") && !params.cameraDrift,
+          "new settings enable clarity and local drift corrections")
+    check(params.environment == .none && !params.hideDesktop, "the environment and hide controls start off")
+    settings.zoom = 1.2
+    settings.environment = .lakesideNight
+    settings.apply(to: &params)
+    check(params.environment == .lakesideNight && params.zoom == 0.75, "entering the environment uses its desktop size")
+    settings.zoom = 0.4
+    settings.environment = .none
+    check(settings.zoom == 1.2, "leaving the environment restores the previous desktop size")
+    settings.environment = .lakesideNight
+    check(Settings(defaults: defaults).zoom == 0.4, "the environment remembers its own desktop size")
+    settings.environment = .none
+    defaults.set(true, forKey: "useAirPods")
+    check(settings.tracking == .both, "existing AirPods tracking preferences still apply")
+    defaults.removeObject(forKey: "useAirPods")
     settings.autoRecenter = true
     settings.setFlag("lookAwayRecenter", true)
     settings.setFlag("typingDrift", true)
@@ -563,7 +628,6 @@ do {
     check(settings.followStyle == .smooth && settings.currentPreset == .fixedViewHeight,
           "existing follow settings retain their behavior without a follow-style key")
     settings.applyPreset(.steadyFollow)
-    var params = Renderer.Params()
     Settings(defaults: defaults).apply(to: &params)
     check(params.isSteadyFollow && !params.lockYaw && !params.lockPitch && !params.lockRoll && params.yawGain == 1
           && settings.currentPreset == .steadyFollow, "Steady Follow persists and enables compensation on all three axes")
@@ -571,16 +635,53 @@ do {
     settings.apply(to: &params)
     check(!params.isSteadyFollow, "turning Follow off disables Steady Follow")
     settings.applyPreset(.pinned)
+    settings.steady = false
+    settings.setChoice("yawGain", "1.5")
+    let reloaded = Settings(defaults: defaults)
+    reloaded.apply(to: &params)
+    check(params.isPinned && reloaded.currentPreset == .pinned && !params.compensatesMotion && !reloaded.compensatesMotion
+          && !params.autoRecenter && !params.lookAwayRecenter && !params.typingDrift,
+          "turning off Steady image persists and keeps the Pinned anchor fixed")
+    let ultrawide = 32.0 / 9
+    check(params.yawGain == 1.5 && params.curvatureRadius(aspect: ultrawide, distance: 6) == 0 && !params.snapsToPixels,
+          "Pinned starts flat, uses the requested neck saver gain, and keeps perspective")
+    settings.curved = true
+    reloaded.apply(to: &params)
+    check(params.isPinned && params.curvatureRadius(aspect: ultrawide, distance: 6) == 6
+          && params.curvatureRadius(aspect: 16.0 / 9, distance: 6) == 0 && !params.autoRecenter,
+          "turning on curvature affects only ultrawide screens and keeps the Pinned anchor fixed")
+    settings.curved = false
+    reloaded.apply(to: &params)
+    check(params.isPinned && params.curvatureRadius(aspect: ultrawide, distance: 6) == 0,
+          "turning off curvature restores the flat Pinned screen")
+    defaults.removeObject(forKey: "curved")
+    settings.steady = true
     settings.apply(to: &params)
-    check(!params.follow && !params.isSteadyFollow && settings.currentPreset == .pinned
-          && params.compensatesMotion && !params.autoRecenter && !params.lookAwayRecenter && !params.typingDrift,
-          "Pinned compensates head motion and holds the anchor even with saved automatic recentering options")
+    check(params.isPinned && params.compensatesMotion && settings.compensatesMotion,
+          "turning Steady image back on restores gyro motion compensation")
+    settings.steady = false
     settings.applyPreset(.fixedViewHeight)
     settings.apply(to: &params)
     check(params.follow && params.followStyle == .smooth && params.lockPitch && params.lockRoll,
           "Fixed View Height selects its original smooth follow behavior")
     check(params.autoRecenter && params.lookAwayRecenter && params.typingDrift,
           "returning to Smooth Follow restores the user's saved recentering options")
+    check(!params.compensatesMotion && params.yawGain == 1.5 && params.curved && params.snapsToPixels,
+          "returning to Smooth Follow restores the user's saved rotation gain and geometry options")
+}
+
+do {
+    let helperOffset = SIMD3<Double>(0, 0.075, -0.08)
+    let head = simd_quatd.ypr(SIMD3(18, -7, 4) * deg)
+    let panel = simd_quatd.ypr(SIMD3(-12, 5, 0) * deg)
+    let view = Renderer.PinnedView(top: head, bottom: simd_quatd(vector: -head.vector), panel: panel,
+                                   halfView: SIMD2(0.36, 0.20), size: SIMD2(3.5, 2))
+    let rotation = simd_quatd(vector: SIMD4<Double>(view.top))
+    let pivot = SIMD3(Double(view.pivot.x), Double(view.pivot.y), Double(view.pivot.z))
+    let eyeOffset = SIMD3(Double(view.eyeFromNeck.x), Double(view.eyeFromNeck.y), Double(view.eyeFromNeck.z))
+    check(view.top == view.bottom, "equivalent quaternion signs cannot bend a pinned screen during scanout")
+    check(simd_length(pivot + rotation.act(eyeOffset) - panel.inverse.act(head.act(helperOffset) - helperOffset)) < 1e-7,
+          "Pinned moves the eye about a fixed neck pivot with raised and side-screen anchors")
 }
 
 // Small head movements and sustained turns should both be compensated at the display time.
@@ -614,6 +715,197 @@ do {
         worstRMS = max(worstRMS, sqrt(error / Double(count)))
     }
     check(worstRMS < 0.05, String(format: "Pinned tracks small motion and sustained turns with %.3f° RMS pose error", worstRMS))
+}
+
+// A known field and sensor offset must survive turns and keep long-term yaw error bounded.
+do {
+    let field = SIMD3<Double>(-6.4, 36, -5.6)
+    let bias = SIMD3<Double>(34.7, -90.5, 41.1)
+    var fit = CompassCalibrator()
+    var oneAxis = CompassCalibrator()
+    for i in 0..<400 {
+        let t = Double(i) * 0.05
+        let yaw = sin(t) * 50 * deg
+        let pitch = sin(1.5 * t) * 25 * deg
+        let pose = simd_quatd.yawPitch(yaw, pitch)
+        fit.add(pose.inverse.act(field) + bias, pose: pose)
+        let yawOnly = simd_quatd.yawPitch(yaw, 0)
+        oneAxis.add(yawOnly.inverse.act(field) + bias, pose: yawOnly)
+    }
+    check(oneAxis.calibration() == nil, "compass calibration rejects a sweep without vertical movement")
+    let result = fit.calibration()
+    check(result.map { simd_length($0.bias - bias) < 1e-6 } == true,
+          "compass calibration estimates sensor offset from turns and nods")
+
+    if let calibration = result {
+        var compass = CompassHeading()
+        let dt = 1 / 120.0
+        var frame = 0
+        func observe(_ field: SIMD3<Double>, pose: simd_quatd, speed: Double) {
+            frame += 1
+            let tick = UInt32((Double(frame) * dt * 10_000).rounded())
+            compass.update(field, pose: pose, speed: speed, tick: tick, calibration: calibration)
+        }
+        for _ in 0..<240 {
+            observe(field + bias, pose: .identity, speed: 0)
+        }
+        let rate = 0.03 * deg
+        var drift = 0.0
+        for i in 1...14_400 {
+            drift = Double(i) * dt * rate
+            observe(field + bias, pose: .yawPitch(drift, 0), speed: rate)
+        }
+        let residual = abs(drift + compass.correction) / deg
+        check(residual < 0.4 && compass.tracking, String(format: "compass reduces 3.6° of accumulated gyro drift to %.2f°", residual))
+
+        let previous = compass.correction
+        for _ in 0..<600 {
+            observe(field + bias, pose: .yawPitch(drift + 0.7, 0), speed: 45 * deg)
+        }
+        check(compass.correction == previous, "compass correction holds its value during head turns")
+        for _ in 0..<1200 {
+            observe(field + bias + SIMD3(20, 0, -10), pose: .yawPitch(drift, 0), speed: 0)
+        }
+        check(compass.correction == previous && !compass.tracking, "a disturbed magnetic field cannot move the pinned screen")
+        for _ in 0..<240 {
+            observe(field + bias, pose: .yawPitch(drift, 0), speed: 0)
+        }
+        check(compass.tracking, "compass correction resumes after the original field returns")
+
+        let domain = "local.rayneopin.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let settings = Settings(defaults: defaults)
+        settings.tracking = .glasses
+        settings.applyPreset(.pinned)
+        var params = Renderer.Params()
+        settings.apply(to: &params)
+        check(params.compassCalibration == nil, "existing Pinned settings need no compass calibration to keep working")
+        settings.compassCalibration = calibration
+        Settings(defaults: defaults).apply(to: &params)
+        check(params.compassCalibration == calibration, "a valid saved compass calibration is used in Pinned with Glasses Only")
+        settings.setFlag("cameraDrift", true)
+        settings.apply(to: &params)
+        check(params.compassCalibration == nil, "camera and compass heading corrections do not compete")
+    }
+}
+
+// Long sessions use the hardware clock, including its wrap, through the same compass
+// entry point the renderer calls. Field direction can change without changing strength or dip.
+do {
+    let north = SIMD3<Double>(7, 48, -18)
+    let offset = SIMD3<Double>(35, -92, 41)
+    let up = SIMD3<Double>(0, 1, 0)
+    let calibration = CompassCalibration(bias: offset, strength: simd_length(north), horizontalStrength: hypot(north.x, north.z))
+    func disturbance(_ t: Double) -> Double { min(max(0, (t - 900) / 30), 1, max(0, (1_020 - t) / 30)) }
+
+    let legacy = try! JSONDecoder().decode(CompassCalibration.self, from: Data("""
+        {"bias":[35,-92,41],"strength":51.8,"horizontalStrength":18.9}
+        """.utf8))
+    check(legacy.bias == offset && legacy.verticalStrength == nil, "a previously saved compass calibration remains usable")
+
+    for sign in [-1.0, 1.0] {
+        var compass = CompassHeading()
+        var maxFalseMotion = 0.0
+        for i in 0..<150_000 {
+            let turn = sign * 4 * deg * disturbance(Double(i) / 100)
+            let field = simd_quatd(angle: turn, axis: up).act(north)
+            compass.update(field + offset, pose: .identity, speed: 0, tick: UInt32(i * 100), calibration: calibration)
+            maxFalseMotion = max(maxFalseMotion, abs(compass.correction) / deg)
+        }
+        check(maxFalseMotion < 1e-6 && compass.tracking,
+              String(format: "25-minute stationary replay, %+.0f° magnetic excursion at minute 15: %.4f° false pin motion", sign * 4, maxFalseMotion))
+    }
+
+    for hz in [60, 120] {
+        let sign = hz == 60 ? -1.0 : 1.0
+        var fusion = Fusion(bias: .zero)
+        for t in 30...40 {
+            let rate = t == 32 ? 0.33 : 0.0015 * Double(t - 30)
+            fusion.temperature.add(temperature: Double(t), bias: up * (rate * deg), weight: 10)
+        }
+        var compass = CompassHeading()
+        var truth = simd_quatd.identity, magnetic = north
+        var frame = -1, peak = 0.0, peakInterference = 0.0, end = 0.0
+        var tick = UInt32.max - 5_000_000
+        for i in 0..<(1_500 * 500) {
+            let t = Double(i) / 500
+            // Natural small rotations, followed by a deliberately slow 12° head turn.
+            let turn = sign * min(max(t - 1_125, 0), 60) * 0.2
+            let yaw = 0.22 * sin(1.7 * t) + turn
+            let next = simd_quatd.ypr(SIMD3(yaw, 0.12 * sin(t), 0.10 * sin(1.3 * t)) * deg)
+            let gyro = next.angularVelocity(from: truth, dt: 0.002)
+            truth = next
+            let temp = 30 + 9 * -expm1(-t / 450)
+            let warmBias = 0.0015 * (temp - 30)
+            let transient = sign * 0.06 * min(max((t - 600) / 5, 0), 1, max((720 - t) / 5, 0))
+            let noise = 0.20 * sin(2 * .pi * 37 * t)
+            tick &+= 20
+            fusion.update(acc: truth.inverse.act(g), gyro: gyro + up * ((warmBias + transient + noise) * deg),
+                          temperature: temp, tick: tick, allowRestBias: false)
+            if i.isMultiple(of: 5) {
+                let bearing = sign * 4 * disturbance(t) + 0.8 * sin(2 * .pi * 7 * t)
+                magnetic = truth.inverse.act(simd_quatd(angle: bearing * deg, axis: up).act(north)) + offset
+            }
+            let nextFrame = i * hz / 500
+            guard frame != nextFrame else { continue }
+            frame = nextFrame
+            compass.update(magnetic, pose: fusion.q, speed: simd_length(fusion.omega), tick: tick, calibration: calibration)
+            end = abs(wrapAngle(fusion.q.yawPitch.yaw + compass.correction - truth.yawPitch.yaw)) / deg
+            peak = max(peak, end)
+            if t >= 900 && t <= 1_025 { peakInterference = max(peakInterference, end) }
+        }
+        check(peak < 0.55 && end < 0.35, String(format: "%d Hz, 25 minutes of head motion, warm-up and temporary gyro bias: %.3f° peak, %.3f° final", hz, peak, end))
+        check(peakInterference < 0.4, String(format: "%d Hz, two minutes of magnetic interference while gently moving: %.3f° peak yaw error", hz, peakInterference))
+    }
+
+    // Near a local magnetic source, a true slow turn can also rotate the world field.
+    // A correction must not absorb the turn just because the gyro and that error share a sign.
+    var gradient = CompassHeading()
+    var peakGradient = 0.0
+    for i in 0..<18_000 {
+        let t = max(Double(i) / 100 - 5, 0)
+        let yaw = 8 * (1 - cos(t * .pi / 20)) * deg
+        let pose = simd_quatd.yawPitch(yaw, 0)
+        let magnetic = pose.inverse.act(simd_quatd.yawPitch(0.35 * yaw, 0).act(north)) + offset
+        gradient.update(magnetic, pose: pose, speed: abs(8 * deg * .pi / 20 * sin(t * .pi / 20)),
+                        tick: UInt32(i * 100), calibration: calibration)
+        peakGradient = max(peakGradient, abs(gradient.correction) / deg)
+    }
+    check(peakGradient < 0.25, String(format: "deliberate turns through a magnetic gradient: %.3f° maximum false correction", peakGradient))
+
+    var glances = CompassHeading()
+    var maxAfterGlance = 0.0
+    for i in 0..<120_000 {
+        let t = Double(i) / 100
+        let phase = t.truncatingRemainder(dividingBy: 30)
+        let onTurn = phase >= 12 && phase <= 16
+        let a = (phase - 12) * .pi / 2
+        let yaw = onTurn ? 8 * (1 - cos(a)) * deg : 0
+        let rate = onTurn ? 4 * .pi * sin(a) * deg : 0
+        let drift = 0.03 * t * deg
+        let magnetic = simd_quatd.yawPitch(yaw, 0).inverse.act(north) + offset
+        glances.update(magnetic, pose: .yawPitch(yaw + drift, 0), speed: abs(rate + 0.03 * deg),
+                       tick: UInt32(i * 100), calibration: calibration)
+        if phase >= 22 { maxAfterGlance = max(maxAfterGlance, abs(drift + glances.correction) / deg) }
+    }
+    check(maxAfterGlance < 0.65, String(format: "20 minutes of residual gyro bias with a real glance every 30 s: %.3f° maximum settled error", maxAfterGlance))
+
+    var compass = CompassHeading()
+    for _ in 0..<600 {
+        compass.update(north + offset, pose: .identity, speed: 0, tick: 100, calibration: calibration)
+    }
+    check(!compass.tracking && compass.correction == 0, "repeated reports cannot establish compass confidence")
+    for i in 1...240 {
+        compass.update(north + offset, pose: .identity, speed: 0, tick: UInt32(100 + i * 100), calibration: calibration)
+    }
+    let shifted = simd_quatd(angle: 4 * deg, axis: up).act(north) + offset
+    compass.update(shifted, pose: .identity, speed: 0, tick: 5_000_000, calibration: calibration)
+    check(!compass.tracking && compass.correction == 0, "a sensor gap interrupts magnetic tracking without moving the pin")
+    for i in 1...500 {
+        compass.update(shifted, pose: .identity, speed: 0, tick: UInt32(5_000_000 + i * 100), calibration: calibration)
+    }
+    check(compass.tracking && compass.correction == 0, "reacquiring a different field after a gap preserves the current pin")
 }
 
 print(failures == 0 ? "All tests passed" : "\(failures) test(s) failed")

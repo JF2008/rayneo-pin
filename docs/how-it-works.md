@@ -29,7 +29,8 @@ Sleep and wake arrive as ack frames (`0xC8`) with `0x41` / `0x42` at byte 8. The
 | Stage | Method |
 |---|---|
 | Orientation | Mahony complementary filter: gyro integration, gravity correction for pitch/roll, ignored while accelerating. An optional Kalman filter keeps the gyro bias in its state. |
-| Temperature | Bias vs. temperature learned from every rest period, corrected as the glasses warm up |
+| Temperature | Still periods off the head and table calibrations supply temperature bins. The median of slopes between well-separated bins limits the influence of a bad rest reading. Compensation applies within the measured temperature range. |
+| Compass in Pinned | Each fresh hardware timestamp pairs a gyro pose with a magnetic reading. A change in world bearing can correct yaw only to the extent supported by gyro rotation over both recent samples and the current quiet period. A brief glance away and back can carry that evidence across the turn. |
 | Gyro bias | Startup and table calibration, the value saved across launches, and rest-based refinement after VQF (gyro within 2 °/s of its 0.5 s low-pass, accelerometer within 0.5 m/s², ≥1.5 s). Unlike VQF, only corrections under 0.6 °/s are accepted, so slow head turns are not absorbed. |
 | Latency | Late latching (pose read after the drawable is acquired). Look-ahead is 10 ms + 0.45 × frame time, plus 7 ms for the bottom row (panel scan-out), as tuned in XRLinuxDriver for RayNeo. |
 | Micro-movements | 1€ filter, 0.1° soft dead zone and motion-adaptive smoothing (cf. OpenTrack Accela, AirAnchor) |
@@ -42,5 +43,7 @@ When the glasses come off your head (their proximity sensor reads about 1200 off
 ## Rendering
 
 A borderless window covers the glasses' display (black is transparent on the optics). Metal renders on its own thread, paced by `CAMetalDisplayLink`, so prediction targets the moment the frame reaches the panel. ScreenCaptureKit frames are used straight from their IOSurface when possible, and otherwise only the changed regions are copied. Text is resampled in gamma space (as macOS draws it) with a bicubic filter and a clamped unsharp mask, which removes the halo that linear-light resizing caused. Frames are skipped while nothing changes. Our own windows are excluded from the capture.
+
+In Pinned, each display row uses a predicted eye pose for its scan-out time. Rays from that pose intersect a flat plane or a curved ultrawide surface at the position and angle set by Recenter. The desktop and cursor use the same intersection coordinates. The camera position estimates the small shift caused by a head turn about the neck. The glasses supply rotation data, so body translation is untracked.
 
 `RayNeoPin --render-lab` renders real text through this pipeline offscreen and scores it against native text. See [TESTING.md](../TESTING.md) for the local command, results, and options.

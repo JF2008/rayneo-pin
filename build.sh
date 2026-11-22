@@ -64,6 +64,7 @@ trap 'exit 143' TERM
 APP="$stage/$BUNDLE"
 
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+/bin/cp -R Assets/Environments "$APP/Contents/Resources/"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

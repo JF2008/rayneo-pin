@@ -10,6 +10,7 @@
 import AppKit
 import CoreVideo
 import Metal
+import MetalKit
 import QuartzCore
 import simd
 import SwiftUI
@@ -21,7 +22,7 @@ enum TrackingMode: String, CaseIterable {
         switch self {
         case .glasses: return "Glasses Only"
         case .airpods: return "AirPods Only"
-        case .both: return "Glasses + AirPods (recommended)"
+        case .both: return "Glasses + AirPods"
         }
     }
 }
@@ -169,7 +170,7 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         var autoRecenter = false
         var steady = true
         var sharpness = 0.5
-        var tracking = TrackingMode.both
+        var tracking = TrackingMode.glasses
         var paused = false
         var developer = false
         // Readability
@@ -177,14 +178,17 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         var motionSharpen = true // soften sharpening while turning to limit shimmer
         var smartFilter = true // Catmull-Rom near 1:1 and when magnified, RGSS when shrunk further
         var pixelLock = true // still + ~1:1 scale: draw exactly on the pixel grid
-        var curved = true // ultrawide screens bend around you
+        var curved = false // ultrawide screens bend around you
         var warmth = 0.0 // 0…1, less blue light
         var brightness = 1.0
         // Anchoring
         var follow = false // Smooth Follow: the screen glides back in front of you
         var followStyle = FollowStyle.smooth
+        var isPinned: Bool { !follow && !lockYaw && !lockPitch && !lockRoll }
         var isSteadyFollow: Bool { follow && followStyle == .steady }
-        var compensatesMotion: Bool { isSteadyFollow || (steady && !follow && !lockYaw && !lockPitch && !lockRoll) }
+        var compensatesMotion: Bool { isSteadyFollow || (steady && isPinned) }
+        func curvatureRadius(aspect: Double, distance: Double) -> Double { curved && aspect > 2.2 ? distance : 0 }
+        var snapsToPixels: Bool { pixelLock && !isPinned && !isSteadyFollow }
         var followDeadzone = 20.0 * .pi / 180
         var lookAwayRecenter = false
         var screenPitch = 0.0 // rad, raises/lowers the screen
@@ -199,9 +203,12 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         var airPodsBias = true // learn the glasses' gyro bias from the AirPods while moving
         var airPodsScale = false // learn the glasses' gyro sensitivity from the AirPods
         var cameraDrift = false // the Mac's camera sees which way your face points
+        var compassCalibration: CompassCalibration?
         var typingDrift = false // while typing you look at the caret
         var metalHUD = false
         var telemetry = false // record sensors and decisions to ~/Library/Logs/RayNeoPin
+        var environment = VirtualEnvironment.none
+        var hideDesktop = false
     }
 
     /// Fraction of the view width the screen covers at zoom 1.
@@ -226,7 +233,12 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
+    private let pinnedPipeline: MTLRenderPipelineState
+    private let environmentPipeline: MTLRenderPipelineState
     private let sampler: MTLSamplerState
+    private let environmentSampler: MTLSamplerState
+    private let environmentLoader: MTKTextureLoader
+    private static let environmentLoadingQueue = DispatchQueue(label: "RayNeoPin environment textures", qos: .userInitiated)
     private var textureCache: CVMetalTextureCache?
     private let eyeSize: (w: Double, h: Double)
 
@@ -249,6 +261,8 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
     private var pendingSides: [(Capture, Int)]?
 
     private let lock = NSLock()
+    private var environmentTexture: MTLTexture?
+    private var environmentRevision = 0
     // RAYNEOPIN_STILL=1 (testing): keep the screen centered, ignoring head tracking.
     private var params = Params(paused: ProcessInfo.processInfo.environment["RAYNEOPIN_STILL"] != nil)
     private var recenterRequested = true
@@ -299,6 +313,8 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
     private var devScaleUpdates = 0
     // Mac camera as an absolute heading reference.
     private var cameraHeading = HeadingReference()
+    private var compassHeading = CompassHeading()
+    private var activeCompassCalibration: CompassCalibration?
     private var faceSign = 0.0 // +1/−1 once the face yaw's direction is known
     private var faceCorr = (xy: 0.0, xx: 0.0, yy: 0.0, n: 0)
     private var lastFacePair: (face: Double, glasses: Double)?
@@ -310,6 +326,11 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
     private var following = false
     private var wasSteadyFollow = false
     private var wasCompensatingMotion = false
+    // The environment keeps its own level anchor, even when the desktop follows or recenters.
+    private var viewedEnvironmentRevision = 0
+    private var environmentAnchor: simd_quatd?
+    private var environmentHead = simd_quatd.identity
+    private var environmentHeadBottom = simd_quatd.identity
     private var awayTime = 0.0
     private var stillAway = 0.0
     private var hasPose = false
@@ -349,6 +370,13 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
     // rect places a sub-quad on the screen (center xy, size zw); (0,0,1,1) is the whole screen.
     struct Screen { float2 size; float distance; float radius; float4 rect; float lockBlend; uint columns; };
     struct Look { float sharpness; float texelsPerPixel; uint sharpen; uint sampling; float4 tint; float exact; };
+    struct PinnedView {
+        float4 top, bottom;    // view-to-panel rotation at the top and bottom of scanout
+        float4 pivot;          // neck pivot in panel space, with screen distance in w
+        float4 eyeFromNeck;    // curvature radius in w, zero for a flat screen
+        float2 halfView, size;
+        float4 cursor;         // origin and size in screen UV coordinates
+    };
 
     // mvp[0] is predicted for when the top row lights up, mvp[1] for the bottom row (the panel
     // scans out top to bottom); each vertex blends by where it lands on screen. mvp[2] is the
@@ -421,14 +449,12 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
     }
 
     // Sharpening in output-pixel units restores edge contrast lost when the desktop is resampled.
-    fragment float4 fs(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]],
-                       constant Look &lk [[buffer(0)]]) {
-        float2 dx = dfdx(in.uv), dy = dfdy(in.uv);
-        float4 c = base(tex, s, in.uv, dx, dy, lk);
+    float4 shade(float2 uv, float2 dx, float2 dy, texture2d<float> tex, sampler s, constant Look &lk) {
+        float4 c = base(tex, s, uv, dx, dy, lk);
         if (lk.sharpness > 0.0 && lk.exact < 0.5) {
             gradient2d g(dx, dy);
-            float3 n = tex.sample(s, in.uv - dy, g).rgb, w = tex.sample(s, in.uv - dx, g).rgb;
-            float3 e = tex.sample(s, in.uv + dx, g).rgb, so = tex.sample(s, in.uv + dy, g).rgb;
+            float3 n = tex.sample(s, uv - dy, g).rgb, w = tex.sample(s, uv - dx, g).rgb;
+            float3 e = tex.sample(s, uv + dx, g).rgb, so = tex.sample(s, uv + dy, g).rgb;
             float3 mn = min(min(n, w), min(e, so)), mx = max(max(n, w), max(e, so));
             if (lk.sharpen == 0) {
                 // AMD FidelityFX RCAS: the strongest sharpening that can't clip, per pixel.
@@ -445,6 +471,84 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         }
         c.rgb *= lk.tint.rgb;
         return c;
+    }
+
+    fragment float4 fs(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]],
+                       constant Look &lk [[buffer(0)]]) {
+        return shade(in.uv, dfdx(in.uv), dfdy(in.uv), tex, s, lk);
+    }
+
+    vertex VOut pinnedVS(uint vid [[vertex_id]]) {
+        float2 ndc = float2(vid < 2 ? -1.0 : 1.0, (vid % 2) == 0 ? -1.0 : 1.0);
+        return { float4(ndc, 0.5, 1.0), ndc };
+    }
+
+    float3 rotate(float4 q, float3 v) {
+        float3 twiceCross = 2.0 * cross(q.xyz, v);
+        return v + q.w * twiceCross + cross(q.xyz, twiceCross);
+    }
+
+    struct EnvironmentView {
+        float4 top, bottom;
+        float2 halfView;
+        float longitudeOffset;
+    };
+
+    fragment float4 environmentFS(VOut in [[stage_in]], texture2d<float> panorama [[texture(0)]],
+                                  sampler s [[sampler(0)]], constant EnvironmentView &view [[buffer(0)]]) {
+        float row = 0.5 - 0.5 * in.uv.y;
+        float4 pose = normalize(mix(view.top, view.bottom, row));
+        float3 ray = rotate(pose, float3(in.uv * view.halfView, -1.0));
+        float2 uv = float2(0.5 + view.longitudeOffset + atan2(ray.x, -ray.z) / (2.0 * M_PI_F),
+                           atan2(length(ray.xz), ray.y) / M_PI_F);
+        float2 dx = dfdx(uv), dy = dfdy(uv);
+        // The longitude wraps at the seam. Keep mip selection continuous across it.
+        dx.x -= round(dx.x);
+        dy.x -= round(dy.x);
+        return float4(panorama.sample(s, uv, gradient2d(dx, dy)).rgb, 1);
+    }
+
+    // A whole scanline uses one camera pose. Each ray intersects the same anchored surface.
+    fragment float4 pinnedFS(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                             texture2d<float> pointer [[texture(1)]], sampler s [[sampler(0)]],
+                             constant Look &lk [[buffer(0)]], constant PinnedView &view [[buffer(1)]]) {
+        float row = 0.5 - 0.5 * in.uv.y;
+        float4 q = normalize(mix(view.top, view.bottom, row));
+        float3 ray = rotate(q, float3(in.uv * view.halfView, -1.0));
+        float3 eye = view.pivot.xyz + rotate(q, view.eyeFromNeck.xyz);
+        float distance = view.pivot.w, radius = view.eyeFromNeck.w;
+        float2 screen;
+        bool visible;
+        if (radius > 0.0) {
+            // The eye is inside the cylinder. Use the forward exit point and unwrap its arc.
+            float axisZ = radius - distance;
+            float2 fromAxis = eye.xz - float2(0.0, axisZ);
+            float a = dot(ray.xz, ray.xz);
+            float b = dot(fromAxis, ray.xz);
+            float c = dot(fromAxis, fromAxis) - radius * radius;
+            float t = (sqrt(max(0.0, b * b - a * c)) - b) / max(a, 0.000001);
+            float3 hit = eye + t * ray;
+            screen = float2(radius * atan2(hit.x, axisZ - hit.z), hit.y);
+            visible = a > 0.000001;
+        } else {
+            float t = (-distance - eye.z) / min(ray.z, -0.0001);
+            screen = eye.xy + t * ray.xy;
+            visible = ray.z < -0.0001;
+        }
+        float2 uv = screen * float2(1, -1) / view.size + 0.5;
+        float2 dx = dfdx(uv), dy = dfdy(uv);
+        if (!visible) discard_fragment();
+        bool onScreen = all(uv >= 0.0) && all(uv < 1.0);
+        float2 cursorUV = (uv - view.cursor.xy) / max(view.cursor.zw, float2(0.000001));
+        bool onCursor = view.cursor.z > 0.0 && all(cursorUV >= 0.0) && all(cursorUV < 1.0);
+        if (!onScreen && !onCursor) discard_fragment();
+        float4 color = onScreen ? shade(uv, dx, dy, tex, s, lk) : float4(0.0);
+        if (onCursor) {
+            float4 cursor = pointer.sample(s, cursorUV, level(0));
+            cursor.rgb *= lk.tint.rgb;
+            color = cursor + (1.0 - cursor.a) * color;
+        }
+        return color;
     }
     """
 
@@ -466,6 +570,49 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         var exact: Float
     }
 
+    struct PinnedView {
+        /// Approximate virtual image distance of the Air 4 Pro, in meters.
+        static let distance = 6.0
+        var top: SIMD4<Float>
+        var bottom: SIMD4<Float>
+        var pivot: SIMD4<Float>
+        var eyeFromNeck: SIMD4<Float>
+        var halfView: SIMD2<Float>
+        var size: SIMD2<Float>
+        var cursor: SIMD4<Float>
+
+        init(top: simd_quatd, bottom: simd_quatd, panel: simd_quatd, halfView: SIMD2<Double>, size: SIMD2<Double>,
+             radius: Double = 0, cursor: CursorPlacement? = nil) {
+            let toPanel = panel.inverse
+            let start = (toPanel * top).vector
+            let end = (toPanel * bottom).vector
+            self.top = SIMD4<Float>(start)
+            self.bottom = SIMD4<Float>(simd_dot(start, end) < 0 ? -end : end)
+            // Estimate the eye's small translation as the head rotates about the neck.
+            // Put the eyes at the origin of the anchor frame when looking straight ahead.
+            let offset = SIMD3<Double>(0, 0.075, -0.08)
+            pivot = SIMD4(SIMD3<Float>(toPanel.act(-offset)), Float(Self.distance))
+            eyeFromNeck = SIMD4(SIMD3<Float>(offset), Float(radius))
+            self.halfView = SIMD2<Float>(halfView)
+            self.size = SIMD2<Float>(size)
+            self.cursor = cursor.map { SIMD4(Float($0.x), Float($0.y), Float($0.w), Float($0.h)) } ?? .zero
+        }
+    }
+
+    struct EnvironmentView: Equatable {
+        var top: SIMD4<Float>
+        var bottom: SIMD4<Float>
+        var halfView: SIMD2<Float>
+        var longitudeOffset: Float
+
+        init(top: simd_quatd, bottom: simd_quatd, halfView: SIMD2<Double>, longitudeOffset: Float) {
+            self.top = SIMD4<Float>(top.vector)
+            self.bottom = SIMD4<Float>(simd_dot(top.vector, bottom.vector) < 0 ? -bottom.vector : bottom.vector)
+            self.halfView = SIMD2<Float>(halfView)
+            self.longitudeOffset = longitudeOffset
+        }
+    }
+
     /// Screen size and projection for one panel.
     private struct Geometry {
         var halfW: Double
@@ -482,6 +629,7 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
     private struct Signature: Equatable {
         var head: SIMD4<Double>
         var headBottom: SIMD4<Double>
+        var environment: EnvironmentView?
         var zoom: Double
         var lockBlend: Double
         var motion: Double
@@ -498,6 +646,7 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         var zoom = 1.0
         var lockBlend = 0.0
         var lockMatrix = matrix_identity_float4x4
+        var environment: (view: EnvironmentView, texture: MTLTexture)?
         var needsDraw = true
     }
 
@@ -535,6 +684,13 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         pd.colorAttachments[0].sourceAlphaBlendFactor = .one
         pd.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         pipeline = try device.makeRenderPipelineState(descriptor: pd)
+        pd.vertexFunction = library.makeFunction(name: "pinnedVS")
+        pd.fragmentFunction = library.makeFunction(name: "pinnedFS")
+        pinnedPipeline = try device.makeRenderPipelineState(descriptor: pd)
+        pd.fragmentFunction = library.makeFunction(name: "environmentFS")
+        pd.colorAttachments[0].isBlendingEnabled = false
+        environmentPipeline = try device.makeRenderPipelineState(descriptor: pd)
+        environmentLoader = MTKTextureLoader(device: device)
 
         let sd = MTLSamplerDescriptor()
         sd.minFilter = .linear
@@ -544,6 +700,8 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         sd.sAddressMode = .clampToEdge
         sd.tAddressMode = .clampToEdge
         sampler = device.makeSamplerState(descriptor: sd)!
+        sd.sAddressMode = .repeat
+        environmentSampler = device.makeSamplerState(descriptor: sd)!
         CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
 
         // With `screen:` the rect is relative to that screen; the global frame is set right after.
@@ -669,7 +827,48 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
     // MARK: Main-thread API
 
     func update(_ change: (inout Params) -> Void) {
-        lock.lock(); change(&params); lock.unlock()
+        lock.lock()
+        let previous = params.environment
+        change(&params)
+        let next = params.environment
+        let changed = next != previous
+        if changed {
+            environmentRevision &+= 1
+            environmentTexture = nil
+        }
+        let revision = environmentRevision
+        lock.unlock()
+        if changed, next != .none { loadEnvironment(next, revision: revision) }
+    }
+
+    private func loadEnvironment(_ environment: VirtualEnvironment, revision: Int) {
+        guard let url = environment.panoramaURL else {
+            show("Environment image is missing", icon: "exclamationmark.triangle.fill", tone: .warning)
+            return
+        }
+        // Only decode one large panorama at a time. Skip queued choices that the user has left.
+        Self.environmentLoadingQueue.async { [weak self] in
+            guard let self, self.lock.withLock({ self.environmentRevision == revision }) else { return }
+            let result = autoreleasepool {
+                Result {
+                    try self.environmentLoader.newTexture(URL: url, options: [
+                        .origin: MTKTextureLoader.Origin.topLeft.rawValue,
+                        .SRGB: !self.gammaSpace,
+                        .generateMipmaps: true,
+                        .textureStorageMode: MTLStorageMode.private.rawValue,
+                        .textureUsage: MTLTextureUsage.shaderRead.rawValue,
+                    ])
+                }
+            }
+            self.lock.lock()
+            let current = self.environmentRevision == revision
+            if current { self.environmentTexture = try? result.get() }
+            self.lock.unlock()
+            if current, case .failure(let error) = result {
+                NSLog("RayNeoPin: environment: %@", error.localizedDescription)
+                self.show("Couldn’t load \(environment.title)", icon: "exclamationmark.triangle.fill", tone: .warning)
+            }
+        }
     }
 
     var currentParams: Params {
@@ -853,6 +1052,8 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
 
         lock.lock()
         let p = params
+        let panorama = environmentTexture
+        let panoramaRevision = environmentRevision
         let recenterNow = recenterRequested
         recenterRequested = false
         if airPodsResetRequested || ((!p.airPodsBias || p.tracking == .glasses) && devBiasApplied != .zero) {
@@ -1082,8 +1283,31 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
             if faceSign != 0, let q = pose { pose = simd_quatd(angle: cameraHeading.correction, axis: SIMD3(0, 1, 0)) * q }
         }
 
+        let compassChanged = p.compassCalibration != activeCompassCalibration
+        if compassChanged { activeCompassCalibration = p.compassCalibration }
+        if compassChanged || recenterNow || !hasPose {
+            if let levelAnchor = environmentAnchor, compassHeading.correction != 0 {
+                // Keep the landscape at the same heading when recentering resets the compass offset.
+                let headingReset = simd_quatd(angle: -compassHeading.correction, axis: SIMD3(0, 1, 0))
+                environmentAnchor = headingReset * levelAnchor
+            }
+            compassHeading = CompassHeading()
+        }
+        if let calibration = p.compassCalibration, let gyroPose = pose, !p.paused {
+            if let tick = s.tick {
+                compassHeading.update(s.magnetic, pose: gyroPose, speed: simd_length(omega), tick: tick, calibration: calibration)
+            }
+            pose = simd_quatd(angle: compassHeading.correction, axis: SIMD3(0, 1, 0)) * gyroPose
+        }
+
         var f = Frame()
         f.params = p
+        if viewedEnvironmentRevision != panoramaRevision {
+            viewedEnvironmentRevision = panoramaRevision
+            environmentAnchor = nil
+            environmentHead = .identity
+            environmentHeadBottom = .identity
+        }
         let panel = panels[0]
         var head = simd_quatd.identity
         var headBottom = simd_quatd.identity
@@ -1095,7 +1319,7 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
             let predictRate = simd_length(omega) < simd_length(omegaLP) ? omega : omegaLP
             if recenterNow, p.telemetry { Telemetry.shared.event("recenter", time: frameStart) }
             if recenterNow { calibration.restartSweeps() } // the guided turn starts again from here
-            let resetPose = recenterNow || !hasPose || p.isSteadyFollow != wasSteadyFollow
+            let resetPose = recenterNow || !hasPose || compassChanged || p.isSteadyFollow != wasSteadyFollow
             wasSteadyFollow = p.isSteadyFollow
             let resetFilter = resetPose || p.compensatesMotion != wasCompensatingMotion
             wasCompensatingMotion = p.compensatesMotion
@@ -1171,8 +1395,15 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
             head = viewRotation(anchor.inverse * steadyPose, p)
             // The bottom row lights up ~7 ms after the top one (XRLinuxDriver's RayNeo scanline value);
             // only while moving, so still images stay perfectly still.
-            let scanout = 0.007 * (p.compensatesMotion ? 1 : t)
-            headBottom = viewRotation(anchor.inverse * steadyPose.extrapolated(omega, scanout), p)
+            let scanout = 0.007 * (p.isPinned || p.isSteadyFollow ? 1 : t)
+            let bottomPose = steadyPose.extrapolated(omega, scanout)
+            headBottom = viewRotation(anchor.inverse * bottomPose, p)
+            if p.environment != .none {
+                let levelAnchor = environmentAnchor ?? .yawPitch(pose.yawPitch.yaw, 0)
+                environmentAnchor = levelAnchor
+                environmentHead = levelAnchor.inverse * steadyPose
+                environmentHeadBottom = levelAnchor.inverse * bottomPose
+            }
             devSteadyDelta = shortestAngle(steadyPose, filtered)
         } else if pose == nil {
             hasPose = false
@@ -1195,7 +1426,7 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         zoomFix += (fixTarget - zoomFix) * min(dt / 0.3, 1)
         if abs(zoomFix - fixTarget) < 1e-5 { zoomFix = fixTarget }
         f.zoom = zoom * zoomFix
-        if p.pixelLock, !p.isSteadyFollow, fixTarget != 1, zoomFix == fixTarget, zoom == p.zoom, frameStart - steadyMoved > 0.25, f.motion == 0,
+        if p.snapsToPixels, fixTarget != 1, zoomFix == fixTarget, zoom == p.zoom, frameStart - steadyMoved > 0.25, f.motion == 0,
            let tex = panel.texture {
             let g = geometry(p, aspect: panel.aspect, zoom: f.zoom)
             if let snap = pixelLock(vp: viewProjection(head, g, yaw: 0, p), g, texture: SIMD2(Double(tex.width), Double(tex.height))) {
@@ -1211,9 +1442,14 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         f.lockBlend = lockBlend
         f.head = head
         f.headBottom = headBottom
+        if let panorama {
+            f.environment = (EnvironmentView(top: environmentHead, bottom: environmentHeadBottom,
+                                             halfView: viewHalfSize(p.fovDiagonal),
+                                             longitudeOffset: p.environment.startingLongitude), panorama)
+        }
         devHead = head
 
-        let signature = Signature(head: head.vector, headBottom: headBottom.vector, zoom: f.zoom, lockBlend: lockBlend,
+        let signature = Signature(head: head.vector, headBottom: headBottom.vector, environment: f.environment?.view, zoom: f.zoom, lockBlend: lockBlend,
                                   motion: f.motion, serials: panels.map { $0.capture.latestSerial() },
                                   cursor: cursorVersion, params: p)
         f.needsDraw = !p.skipIdle || signature != lastSignature
@@ -1310,6 +1546,7 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         var r: [String] = []
         if s.head != last.head { r.append("head") }
         if s.headBottom != last.headBottom { r.append("scanline") }
+        if s.environment != last.environment { r.append("environment") }
         if s.zoom != last.zoom { r.append("zoom") }
         if s.lockBlend != last.lockBlend { r.append("lock") }
         if s.motion != last.motion { r.append("motion") }
@@ -1573,6 +1810,10 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
                          + "   correction " + d(cameraHeading.correction) + "°   gap " + (devFaceGap.map { d($0) + "°" } ?? "—"))
         }
         lines.append("")
+        if p.compassCalibration != nil {
+            let status = compassHeading.tracking ? "tracking heading" : "waiting for a stable field"
+            lines.append("COMPASS       \(status)   correction \(d(compassHeading.correction))°")
+        }
         lines.append("PIPELINE      pose " + (pose.map { ypr($0.ypr) } ?? "none"))
         lines.append("  anchor      " + ypr(anchor.ypr) + (following ? "   FOLLOWING" : "") + (devTyping ? "   typing prior" : ""))
         lines.append("  head→view   " + ypr(devHead.ypr) + "   (after locks)")
@@ -1637,10 +1878,17 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
     /// otherwise only the changed areas are copied into the mipmapped texture.
     private func upload(_ panel: Panel, _ cb: MTLCommandBuffer) {
         let switching = panel.wantsMips != panel.hasMips
-        guard let cache = textureCache, panel.capture.latestSerial() != panel.serial || switching,
-              let frame = panel.capture.takeFrame() else { return }
+        guard let cache = textureCache,
+              let frame = panel.capture.takeFrame(after: panel.serial, force: switching) else { return }
         panel.serial = frame.serial
-        let pb = frame.buffer
+        // A frame still being drawn by the GPU must not go back to ScreenCaptureKit for reuse yet.
+        if let old = panel.source { cb.addCompletedHandler { _ in _ = old } }
+        guard let pb = frame.buffer else {
+            panel.texture = nil
+            panel.source = nil
+            panel.hasMips = false
+            return
+        }
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         if panel.side == 0 {
             devCaptureFrames += 1
@@ -1651,8 +1899,6 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         guard let cvTex, let src = CVMetalTextureGetTexture(cvTex) else { return }
         panel.aspect = Double(w) / Double(h)
 
-        // A frame still being drawn by the GPU must not go back to ScreenCaptureKit for reuse yet.
-        if let old = panel.source { cb.addCompletedHandler { _ in _ = old } }
         guard panel.wantsMips else {
             panel.texture = src
             panel.source = (cvTex, pb)
@@ -1705,8 +1951,6 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         lock.lock()
         let cursor = cursor, cursorTexture = cursorTexture
         lock.unlock()
-        enc.setRenderPipelineState(pipeline)
-        enc.setFragmentSamplerState(sampler, index: 0)
         // Warmth: toward ~3400 K at full strength (less blue, easier on the eyes at night).
         let tint = SIMD4<Float>(Float(p.brightness), Float(p.brightness * (1 - 0.18 * p.warmth)),
                                 Float(p.brightness * (1 - 0.5 * p.warmth)), 1)
@@ -1715,18 +1959,23 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         let main = geometry(p, aspect: panels[0].aspect, zoom: f.zoom)
         for x in eyes {
             enc.setViewport(MTLViewport(originX: x, originY: 0, width: eyeW, height: h, znear: 0, zfar: 1))
+            if let environment = f.environment {
+                var view = environment.view
+                enc.setRenderPipelineState(environmentPipeline)
+                enc.setFragmentSamplerState(environmentSampler, index: 0)
+                enc.setFragmentTexture(environment.texture, index: 0)
+                enc.setFragmentBytes(&view, length: MemoryLayout<EnvironmentView>.stride, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
+            guard !p.hideDesktop else { continue }
+            enc.setRenderPipelineState(p.isPinned ? pinnedPipeline : pipeline)
+            enc.setFragmentSamplerState(sampler, index: 0)
             for panel in panels {
                 guard let tex = panel.texture else { continue }
                 let g = geometry(p, aspect: panel.aspect, zoom: f.zoom)
                 // Side screens sit edge to edge with the main one, 2° apart; left is +yaw.
                 let yaw = panel.side == 0 ? 0 : -Double(panel.side) * (main.halfAngle + g.halfAngle + 2 * .pi / 180)
                 let locked = panel.side == 0 ? f.lockBlend : 0
-                var m = [floatMatrix(viewProjection(f.head, g, yaw: yaw, p)), floatMatrix(viewProjection(f.headBottom, g, yaw: yaw, p)),
-                         f.lockMatrix]
-                enc.setVertexBytes(&m, length: MemoryLayout<simd_float4x4>.stride * 3, index: 0)
-                let columns: UInt32 = g.radius > 0 ? 96 : 1
-                var screen = ScreenUniform(size: SIMD2(Float(g.width), Float(g.height)), distance: Float(g.distance), radius: Float(g.radius),
-                                           rect: SIMD4(0, 0, 1, 1), lockBlend: Float(locked), columns: columns)
                 let texelsPerPixel = Double(tex.width) / (g.width / (2 * g.halfW) * eyeW)
                 if panel.side == 0 { devTexelsPerPixel = texelsPerPixel }
                 // Bicubic covers up to 1.6 texels per pixel, plain bilinear about 1; beyond, mipmaps.
@@ -1735,11 +1984,28 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
                 var look = Look(sharpness: Float(sharpness * (1 - locked)),
                                 texelsPerPixel: Float(texelsPerPixel), sharpen: p.sharpenStyle == .rcas ? 0 : 1,
                                 sampling: p.smartFilter ? 1 : 0, tint: tint, exact: panelExact ? 1 : 0)
-                enc.setVertexBytes(&screen, length: MemoryLayout<ScreenUniform>.stride, index: 1)
                 enc.setFragmentBytes(&look, length: MemoryLayout<Look>.stride, index: 0)
                 enc.setFragmentTexture(tex, index: 0)
+                let pointer = cursor.flatMap { $0.panel == panel.side && cursorTexture != nil ? $0 : nil }
+                if p.isPinned {
+                    var view = PinnedView(top: f.head, bottom: f.headBottom, panel: panelRotation(yaw: yaw, pitch: p.screenPitch),
+                                          halfView: SIMD2(g.halfW, g.halfH), size: SIMD2(g.width, g.height),
+                                          radius: g.radius, cursor: pointer)
+                    enc.setFragmentBytes(&view, length: MemoryLayout<PinnedView>.stride, index: 1)
+                    enc.setFragmentTexture(cursorTexture ?? tex, index: 1)
+                    enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    continue
+                }
+
+                var m = [floatMatrix(viewProjection(f.head, g, yaw: yaw, p)), floatMatrix(viewProjection(f.headBottom, g, yaw: yaw, p)),
+                         f.lockMatrix]
+                enc.setVertexBytes(&m, length: MemoryLayout<simd_float4x4>.stride * 3, index: 0)
+                let columns: UInt32 = g.radius > 0 ? 96 : 1
+                var screen = ScreenUniform(size: SIMD2(Float(g.width), Float(g.height)), distance: Float(g.distance), radius: Float(g.radius),
+                                           rect: SIMD4(0, 0, 1, 1), lockBlend: Float(locked), columns: columns)
+                enc.setVertexBytes(&screen, length: MemoryLayout<ScreenUniform>.stride, index: 1)
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: Int(2 * (columns + 1)))
-                if let c = cursor, c.panel == panel.side, let cursorTexture {
+                if let c = pointer, let cursorTexture {
                     // Screen-plane coordinates run −0.5…0.5, y up; the placement is top-left based.
                     screen.rect = SIMD4(Float(c.x + c.w / 2 - 0.5), Float(0.5 - c.y - c.h / 2), Float(c.w), Float(c.h))
                     screen.columns = 1
@@ -1756,18 +2022,21 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
         cb.commit()
     }
 
-    private func geometry(_ p: Params, aspect: Double, zoom: Double) -> Geometry {
+    private func viewHalfSize(_ diagonal: Double) -> SIMD2<Double> {
         let (w, h) = eyeSize
-        let halfDiag = tan(p.fovDiagonal * .pi / 360)
-        let halfW = halfDiag * w / sqrt(w * w + h * h)
-        let halfH = halfDiag * h / sqrt(w * w + h * h)
-        let distance = 1.0
+        let halfDiag = tan(diagonal * .pi / 360)
+        return SIMD2(w, h) * (halfDiag / hypot(w, h))
+    }
+
+    private func geometry(_ p: Params, aspect: Double, zoom: Double) -> Geometry {
+        let half = viewHalfSize(p.fovDiagonal)
+        let distance = p.isPinned ? PinnedView.distance : 1.0
         // Same pixel density whatever the shape: a 32:9 desktop is twice as wide as a 16:9 one.
-        let width = 2 * distance * halfW * Renderer.baseWidth * zoom * max(aspect / (16.0 / 9.0), 1)
+        let width = 2 * distance * half.x * Renderer.baseWidth * zoom * max(aspect / (16.0 / 9.0), 1)
         // Ultrawide (21:9 and wider) bends around you, centered on your head, so its edges are as
         // far away — and as sharp — as its middle.
-        let radius = p.curved && aspect > 2.2 ? distance : 0
-        return Geometry(halfW: halfW, halfH: halfH, width: width, height: width / aspect, distance: distance, radius: radius)
+        let radius = p.curvatureRadius(aspect: aspect, distance: distance)
+        return Geometry(halfW: half.x, halfH: half.y, width: width, height: width / aspect, distance: distance, radius: radius)
     }
 
     /// Projection * camera (inverse head rotation) * where the screen sits (yaw for side screens,
@@ -1779,8 +2048,12 @@ final class Renderer: NSObject, CAMetalDisplayLinkDelegate {
             SIMD4(0, 1 / g.halfH, 0, 0),
             SIMD4(0, 0, far / (near - far), -1),
             SIMD4(0, 0, near * far / (near - far), 0)))
-        let place = simd_quatd(angle: yaw, axis: SIMD3(0, 1, 0)) * simd_quatd(angle: p.screenPitch, axis: SIMD3(1, 0, 0))
+        let place = panelRotation(yaw: yaw, pitch: p.screenPitch)
         return proj * simd_double4x4(head.inverse * place)
+    }
+
+    private func panelRotation(yaw: Double, pitch: Double) -> simd_quatd {
+        simd_quatd(angle: yaw, axis: SIMD3(0, 1, 0)) * simd_quatd(angle: pitch, axis: SIMD3(1, 0, 0))
     }
 
     /// Keep at least 80% of the selected sharpening during turns to preserve small text.

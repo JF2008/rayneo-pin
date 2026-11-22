@@ -5,7 +5,7 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
-final class SettingsModel: ObservableObject {
+@MainActor final class SettingsModel: ObservableObject {
     unowned let app: AppDelegate
 
     init(_ app: AppDelegate) { self.app = app }
@@ -53,7 +53,15 @@ final class SettingsModel: ObservableObject {
     }
 
     var zoom: Binding<Double> {
-        Binding(get: { self.app.settings.zoom }, set: { self.app.setZoom($0); self.changed() })
+        Binding(get: { self.app.settings.zoom }, set: { self.app.setZoom($0) })
+    }
+
+    var environment: Binding<VirtualEnvironment> {
+        Binding(get: { self.app.settings.environment }, set: { self.app.chooseEnvironment($0) })
+    }
+
+    var environmentDesktopHidden: Binding<Bool> {
+        Binding(get: { self.app.environmentDesktopHidden }, set: { self.app.setEnvironmentDesktopHidden($0) })
     }
 
     var refresh: Binding<Bool> {
@@ -156,13 +164,14 @@ struct ToggleRow: View {
 }
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, display, text, tracking, anchoring, accuracy, performance, shortcuts, privacy, about
+    case general, display, environments, text, tracking, anchoring, accuracy, performance, shortcuts, privacy, about
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .general: return "General"
         case .display: return "Display"
+        case .environments: return "Virtual Environments"
         case .text: return "Text Clarity"
         case .tracking: return "Head Tracking"
         case .anchoring: return "Anchoring"
@@ -178,6 +187,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .general: return ("gearshape.fill", .gray)
         case .display: return ("display", .blue)
+        case .environments: return ("mountain.2.fill", .teal)
         case .text: return ("textformat.size", .indigo)
         case .tracking: return ("move.3d", .green)
         case .anchoring: return ("pin.fill", .orange)
@@ -221,6 +231,7 @@ struct SettingsView: View {
                 switch page ?? .general {
                 case .general: general
                 case .display: display
+                case .environments: environments
                 case .text: text
                 case .tracking: tracking
                 case .anchoring: anchoring
@@ -349,10 +360,7 @@ struct SettingsView: View {
             }
             Section("Screen") {
                 Row(title: "Zoom", detail: "⌃⌥I / ⌃⌥O. Around 120% in Glasses Screen, text is pixel-exact.") {
-                    HStack {
-                        Slider(value: m.zoom, in: 0.6...2.4).frame(width: 200)
-                        Text("\(Int((m.app.settings.zoom * 100).rounded()))%").monospacedDigit().frame(width: 44, alignment: .trailing)
-                    }
+                    zoomControl
                 }
                 Row(title: "Height", detail: "Raise or lower the screen. ⌃⌥↑ / ⌃⌥↓") {
                     HStack {
@@ -363,7 +371,8 @@ struct SettingsView: View {
                 Row(title: "Field of view", detail: "If the screen slides when you turn, adjust this. ⌃⌥L / ⌃⌥K") {
                     Stepper("\(Int(m.app.settings.fovDiagonal))°", value: m.value(\.fovDiagonal), in: 25...70, step: 1).fixedSize()
                 }
-                ToggleRow(title: "Curve ultrawide screens", detail: "21:9 and wider wrap around you, so the edges stay sharp.", isOn: m.flag("curved"))
+                ToggleRow(title: "Curve ultrawide screens", detail: "Curves 21:9 and wider screens. In Pinned, the curve stays fixed in space.",
+                          isOn: m.value(\.curved))
             }
             Section("Eye comfort") {
                 Row(title: "Warmth", detail: "Less blue light, for the evening.") {
@@ -379,6 +388,71 @@ struct SettingsView: View {
                     .labelsHidden().fixedSize()
                 }
             }
+        }
+    }
+
+    private var zoomControl: some View {
+        HStack {
+            Slider(value: m.zoom, in: m.app.settings.zoomRange) { Text("Desktop size") }
+                .labelsHidden().frame(width: 170)
+            Text("\(Int((m.app.settings.zoom * 100).rounded()))%")
+                .monospacedDigit().frame(width: 44, alignment: .trailing)
+        }
+    }
+
+    private static let environmentPreviews = Dictionary(uniqueKeysWithValues: VirtualEnvironment.scenes.compactMap { scene in
+        scene.previewURL.flatMap { NSImage(contentsOf: $0) }.map { (scene, $0) }
+    })
+
+    private var environments: some View {
+        Form {
+            Section {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(VirtualEnvironment.scenes) { scene in
+                        let selected = m.environment.wrappedValue == scene
+                        Button {
+                            m.environment.wrappedValue = scene
+                        } label: {
+                            VStack(alignment: .leading, spacing: 7) {
+                                Color.clear.aspectRatio(16.0 / 9, contentMode: .fit)
+                                    .overlay {
+                                        if let preview = Self.environmentPreviews[scene] {
+                                            Image(nsImage: preview).resizable().scaledToFill().accessibilityHidden(true)
+                                        }
+                                    }
+                                    .background(.quaternary)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 2)
+                                    }
+                                Text(scene.title).font(.subheadline.weight(selected ? .semibold : .regular))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                .padding(.vertical, 4)
+            } header: {
+                HStack {
+                    Text("Environment")
+                    Spacer()
+                    Button("Turn Off") { m.environment.wrappedValue = .none }
+                        .disabled(m.environment.wrappedValue == .none)
+                }
+            }
+            Section("Desktop") {
+                Row(title: "Desktop size", detail: "Make the desktop smaller to see more of the scene. ⌃⌥I / ⌃⌥O") {
+                    zoomControl
+                }
+                ToggleRow(title: "Hide desktop", detail: "Pause screen capture while you look around. ⌃⌥H",
+                          isOn: m.environmentDesktopHidden)
+            }
+            .disabled(m.app.settings.environment == .none)
         }
     }
 
@@ -400,7 +474,10 @@ struct SettingsView: View {
                 ToggleRow(title: "Resize text like macOS", detail: "Removes the glow around light text and the thinning of dark text.", isOn: m.flag("gammaResample"))
                 ToggleRow(title: "Sharper sampling", detail: "Bicubic instead of bilinear: crisp strokes even while the screen moves.", isOn: m.flag("smartFilter"))
                 ToggleRow(title: "Soften sharpening during turns", detail: "Keeps text sharp while reducing shimmer as you turn.", isOn: m.flag("motionSharpen"))
-                ToggleRow(title: "Pixel lock when still", detail: "Aligns the screen to exact pixels when it is already nearly aligned.", isOn: m.flag("pixelLock"))
+                ToggleRow(title: m.app.settings.currentPreset == .pinned ? "Native-size zoom" : "Pixel lock when still",
+                          detail: m.app.settings.currentPreset == .pinned
+                          ? "Nudges the zoom toward native size while keeping the screen's perspective."
+                          : "Aligns the screen to exact pixels when it is already nearly aligned.", isOn: m.flag("pixelLock"))
                     .disabled(m.app.settings.isSteadyFollow)
             } header: {
                 Text("Text clarity")
@@ -414,7 +491,7 @@ struct SettingsView: View {
     private var tracking: some View {
         Form {
             Section("Source") {
-                Row(title: "Head tracking", detail: "The AirPods' heading cancels the glasses' slow sideways drift.") {
+                Row(title: "Head tracking", detail: "Glasses Only uses the glasses’ compass for Pinned after calibration. AirPods are optional.") {
                     Picker("", selection: m.tracking) {
                         ForEach(TrackingMode.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
@@ -433,10 +510,20 @@ struct SettingsView: View {
                     }
                 }
                 ToggleRow(title: "Steady image", detail: m.app.settings.isSteadyFollow
-                          ? "Steady Follow continuously compensates small head movements."
-                          : m.app.settings.currentPreset == .pinned ? "Compensates small head movements while keeping the screen anchored."
-                          : "Ignores heartbeat and micro-movements under 0.1°.", isOn: m.value(\.steady))
+                          ? "Steady Follow always compensates for small head movements."
+                          : m.app.settings.currentPreset == .pinned
+                          ? "Adds gyro compensation for small head movements while the screen stays pinned."
+                          : "Ignores heartbeat and micro-movements under 0.1°.",
+                          isOn: m.app.settings.isSteadyFollow ? .constant(true) : m.value(\.steady))
                     .disabled(m.app.settings.isSteadyFollow)
+            }
+            Section("Compass") {
+                ToggleRow(title: "Correct sideways drift with the compass",
+                          detail: "Uses the glasses’ compass in Pinned with Glasses Only after calibration.",
+                          isOn: m.flag("compassCorrection"))
+                Row(title: "Compass calibration", detail: "Wear the glasses and slowly look left, right, up and down.") {
+                    Button("Calibrate Compass…", action: m.run { m.app.calibrateCompass() })
+                }
             }
             if m.app.settings.tracking != .glasses {
                 Section("AirPods calibration") {
@@ -498,7 +585,7 @@ struct SettingsView: View {
                     .disabled(!m.app.settings.allowsAutomaticAnchoring)
             }
             Section("Comfort") {
-                Row(title: "Neck saver", detail: "Turn less, see more: 1.5× means turning 30° shows 45°.") {
+                Row(title: "Neck saver", detail: "Turn less, see more. At 1.5×, turning 30° shows 45°. Leave off for natural head turns in Pinned.") {
                     Picker("", selection: m.choice("yawGain")) {
                         Text("Off").tag("1"); Text("1.25×").tag("1.25"); Text("1.5×").tag("1.5"); Text("2×").tag("2")
                     }
@@ -599,7 +686,7 @@ struct SettingsView: View {
         ("⌃⌥0", "Actual size"), ("⌃⌥↑", "Raise the screen"), ("⌃⌥↓", "Lower the screen"),
         ("⌃⌥Y", "Lock yaw (follow left/right)"), ("⌃⌥P", "Lock pitch (follow up/down)"), ("⌃⌥E", "Lock roll (follow tilt)"),
         ("⌃⌥L", "Field of view +1°"), ("⌃⌥K", "Field of view −1°"), ("⌃⌥G", "Turn-sensitivity calibration"),
-        ("⌃⌥D", "Developer mode"), ("⌃⌥Q", "Quit"),
+        ("⌃⌥H", "Hide or show the desktop in a virtual environment"), ("⌃⌥D", "Developer mode"), ("⌃⌥Q", "Quit"),
     ]
 
     private var about: some View {
@@ -622,7 +709,7 @@ struct SettingsView: View {
 
 /// `RayNeoPin --settings-snapshot <folder>`: renders every Settings page to a local PNG.
 enum SettingsSnapshot {
-    static func run(_ folder: URL) {
+    @MainActor static func run(_ folder: URL) {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.appearance = NSAppearance(named: .darkAqua)

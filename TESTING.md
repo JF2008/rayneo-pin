@@ -36,8 +36,8 @@ On = enabled by default.
 | Sharpening Style: Adaptive (RCAS) / **Unsharp Mask** | Unsharp | AMD's per-pixel sharpening; it can't draw halos. The unsharp mask is clamped to the neighbouring pixels so it can't overshoot, and scored best in the render lab. Compare at High sharpness. |
 | Soften Sharpening During Turns | on | Keeps at least 80% of the selected sharpening during turns and eases back to full strength when you stop. |
 | Smart Sampling | on | Bicubic (Catmull-Rom) when the screen is enlarged, 4× rotated-grid sampling when shrunk. Look at small text at zoom 120% and 70%. |
-| Pixel Lock When Still | on | Near 1:1 scale, hold still and recenter. The image eases onto the pixel grid only when all four corners are already within about one pixel, so the screen keeps its pinned angle. Developer mode: `pixel lock 100%`, `1:1 fix ×…`. |
-| Curved Ultrawide Screen | on | 21:9 and wider bend around you, so the edges are as far away and as sharp as the middle. |
+| Native-size zoom / Pixel Lock When Still | on | Pinned nudges the zoom to match native pixels near 1:1. Other modes that support pixel lock can also snap the corners when already aligned within about a pixel. |
+| Curved Ultrawide Screen | off in Pinned, on in follow modes | For 21:9 and wider, toggle curvature and check that the screen stays anchored as you look toward each edge. |
 | Warmth / Brightness | off / 100% | Night comfort. Software only: I didn't find RayNeo's hardware brightness command. |
 
 ### Anchoring
@@ -49,7 +49,7 @@ On = enabled by default.
 | Smooth Follow + Dead Zone | off, 20° | The screen stays put until you look past the dead zone, then glides back in front of you. Hides drift. |
 | Recenter After Looking Away | off | Look more than ~35° away for 10 s and then hold still: it recenters there. |
 | Double-Tap to Recenter | on | Two sharp taps on the frame. Thresholds came from Rokid hardware: if it misses taps or fires on its own, tap, then include `taps / peak jerk / peak Δa` from developer mode in an issue. |
-| Neck Saver | off | 1.5× means turning 30° shows 45°. |
+| Neck Saver | off | At 1.5×, turning 30° shows 45°. Use Off for natural head turns in Pinned. |
 | Screen Height | 0° | ⌃⌥↑ / ⌃⌥↓. |
 | Side Screens | off | Extra 1920×1080 virtual displays left/right of the pinned one, drawn beside it in the glasses. Switches to the Virtual Display setup. Each one is a real macOS display. |
 
@@ -89,7 +89,7 @@ Also always on:
 ## Test checklist
 
 1. **Text:** compare Sharpening Style, Smart Sampling and Pixel Lock on small text (e.g. a terminal), in Virtual Display › Crisp at 100% zoom.
-2. **Turning:** turn your head left and right, then stop. Is the text crawling while you move, and is there wobble or overshoot when you stop? Try the 1€ filter vs. Classic, and Prediction Trim.
+2. **Pinned:** recenter on a point in the room. Turn toward each corner, pause, then turn back. Check that the screen's edges stay straight and return to the same points in the room. Try yaw, pitch and roll together, and repeat at 60 and 120 Hz.
 3. **Drift:** do 20 minutes of normal use from a cold start with Glasses Only, first with Temperature Compensation off and then on. Note how far the screen drifted. Repeat with Kalman.
 4. **AirPods:** with Glasses + AirPods, check that `bias learn` settles, and that the heading correction moves less than before.
 5. **Double tap:** tap twice on the temple. Also check it doesn't fire while walking or nodding.

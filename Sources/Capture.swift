@@ -2,6 +2,7 @@
 
 import CoreMedia
 import CoreVideo
+import os
 import ScreenCaptureKit
 
 enum Source: Equatable {
@@ -9,49 +10,57 @@ enum Source: Equatable {
     case window(CGWindowID)
 }
 
-final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
+@MainActor final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     var onError: ((String) -> Void)?
     var onStarted: (() -> Void)?
     /// Window numbers of our own windows, excluded from display captures.
     var ownWindowIDs: () -> [CGWindowID] = { [] }
     private(set) var source: Source?
     private var stream: SCStream?
+    private var resting = true
+    private var shuttingDown = false
+    private var revision = 0
+    private var operation: Task<Void, Never>?
     private let queue = DispatchQueue(label: "capture", qos: .userInteractive)
 
-    private let lock = NSLock()
-    // Holding the pixel buffer keeps ScreenCaptureKit from recycling its IOSurface while we draw it.
-    private var latest: CVPixelBuffer?
-    private var serial = 0
-    /// Union of the areas that changed since the renderer last took a frame, in buffer pixels;
-    /// nil means "everything" (first frame, or ScreenCaptureKit didn't say).
-    private var dirty: CGRect?
-    /// Buffer pixels per point of the source, to convert ScreenCaptureKit's dirty rects (points).
-    private var pointScale = 1.0
+    private struct Frames {
+        var streamID: ObjectIdentifier?
+        // Holding the buffer keeps ScreenCaptureKit from recycling its IOSurface while we draw it.
+        var latest: CVPixelBuffer?
+        var serial = 0
+        // Areas that changed since the previous frame was taken, in pixels. Nil means everything.
+        var dirty: CGRect?
+        var pointScale = 1.0
+    }
+    private let frames = OSAllocatedUnfairLock(uncheckedState: Frames())
 
-    /// Changes whenever a new frame arrives (cheap check for "anything new to draw?").
-    func latestSerial() -> Int {
-        lock.lock(); defer { lock.unlock() }
-        return serial
+    /// Changes on incoming frames and when the last frame is cleared.
+    nonisolated func latestSerial() -> Int {
+        frames.withLockUnchecked { $0.serial }
     }
 
-    /// The newest frame and a counter that changes whenever a new frame arrives.
-    func latestFrame() -> (CVPixelBuffer, Int)? {
-        lock.lock(); defer { lock.unlock() }
-        return latest.map { ($0, serial) }
+    nonisolated func takeFrame(after serial: Int, force: Bool) -> (buffer: CVPixelBuffer?, serial: Int, dirty: CGRect?)? {
+        frames.withLockUnchecked { frames in
+            guard frames.serial != serial || force else { return nil }
+            let frame = (frames.latest, frames.serial, frames.dirty)
+            if frames.latest != nil { frames.dirty = .null }
+            return frame
+        }
     }
 
-    /// The newest frame plus what changed since the previous call (nil: assume everything).
-    func takeFrame() -> (buffer: CVPixelBuffer, serial: Int, dirty: CGRect?)? {
-        lock.lock(); defer { lock.unlock() }
-        guard let latest else { return nil }
-        let d = dirty
-        dirty = .null
-        return (latest, serial, d)
+    private func clearFrames() {
+        frames.withLockUnchecked { frames in
+            if frames.latest != nil { frames.serial &+= 1 }
+            frames.streamID = nil
+            frames.latest = nil
+            frames.dirty = nil
+        }
     }
 
     /// Filter and pixel size for a source, from the current window list.
-    private func makeFilter(_ source: Source) async throws -> (SCContentFilter, CGSize, points: CGFloat)? {
+    private func makeFilter(_ source: Source, for request: Int) async throws -> (SCContentFilter, CGSize, points: CGFloat)? {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        guard request == revision else { return nil }
         switch source {
         case .display(let id):
             guard let display = content.displays.first(where: { $0.displayID == id })
@@ -70,24 +79,62 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    func start(_ source: Source) async {
-        await stop()
+    func start(_ source: Source) {
+        guard !shuttingDown else { return }
         self.source = source
-        // Resting: remember what to capture, start it on resume. Nothing else may restart it,
-        // or macOS keeps showing "Currently Sharing" with the glasses off.
-        if resting { paused = true; return }
+        reconcile()
+    }
+
+    func setResting(_ on: Bool) {
+        guard !shuttingDown, resting != on else { return }
+        resting = on
+        reconcile()
+    }
+
+    func clearSource() {
+        source = nil
+        reconcile()
+    }
+
+    func shutDown() {
+        guard !shuttingDown else { return }
+        shuttingDown = true
+        clearSource()
+    }
+
+    func waitForShutdown() async {
+        await operation?.value
+    }
+
+    private func reconcile() {
+        revision &+= 1
+        clearFrames()
+        // Only one worker owns start/stop. A cancelled request may still be starting in
+        // ScreenCaptureKit, so let it finish and stop that stream before allowing another.
+        guard operation == nil else { return }
+        operation = Task {
+            defer { operation = nil }
+            var handled = revision
+            repeat {
+                handled = revision
+                await closeStream()
+                if handled == revision, !shuttingDown, !resting, let source {
+                    await openStream(for: source, request: handled)
+                }
+            } while handled != revision
+        }
+    }
+
+    private func openStream(for source: Source, request: Int) async {
         do {
-            guard let (filter, captured, points) = try await makeFilter(source) else { return }
+            guard let (filter, captured, points) = try await makeFilter(source, for: request),
+                  request == revision else { return }
             var size = captured
             let cap = 3840.0
             if size.width > cap { size = CGSize(width: cap, height: (size.height * cap / size.width).rounded()) }
 
             let config = SCStreamConfiguration()
             config.width = Int(size.width)
-            lock.lock()
-            pointScale = size.width / max(points, 1)
-            dirty = nil
-            lock.unlock()
             config.height = Int(size.height)
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.colorSpaceName = CGColorSpace.sRGB
@@ -100,12 +147,40 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
             let stream = SCStream(filter: filter, configuration: config, delegate: self)
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-            try await stream.startCapture()
             self.stream = stream
-            paused = false
-            DispatchQueue.main.async { self.onStarted?() }
+            do {
+                try await stream.startCapture()
+            } catch {
+                if self.stream === stream { self.stream = nil }
+                throw error
+            }
+            guard request == revision, self.stream === stream else { return }
+            frames.withLockUnchecked {
+                $0.streamID = ObjectIdentifier(stream)
+                $0.pointScale = size.width / max(points, 1)
+                $0.dirty = nil
+            }
+            onStarted?()
         } catch {
-            onError?("Capture: \(error.localizedDescription)")
+            if request == revision { onError?("Capture: \(error.localizedDescription)") }
+        }
+    }
+
+    private func closeStream() async {
+        guard let stream else { return }
+        var logged = false
+        while self.stream === stream {
+            do {
+                try await stream.stopCapture()
+                self.stream = nil
+            } catch {
+                if !logged {
+                    NSLog("RayNeoPin: retrying screen capture stop: %@", error.localizedDescription)
+                    logged = true
+                }
+                // Keep ownership while stopping; the delegate may also confirm it has stopped.
+                try? await Task.sleep(for: .milliseconds(250))
+            }
         }
     }
 
@@ -113,34 +188,14 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// complete but show a stale image. Re-applying the filter in place fixes it without the
     /// black flash of a restart (rokid-spatial's finding). Called on Space changes.
     func refreshFilter() async {
-        guard let stream, let source, !paused, let (filter, _, _) = try? await makeFilter(source) else { return }
+        let request = revision
+        guard operation == nil, let stream, let source,
+              let (filter, _, _) = try? await makeFilter(source, for: request),
+              request == revision, self.stream === stream else { return }
         try? await stream.updateContentFilter(filter)
-        refreshes += 1
     }
 
-    private(set) var refreshes = 0
-    private(set) var paused = false
-
-    /// True while the glasses aren't worn or aren't plugged in: no capture at all.
-    private(set) var resting = false
-
-    func setResting(_ on: Bool) async {
-        guard on != resting else { return }
-        resting = on
-        if on {
-            paused = true
-            await stop()
-        } else if paused, let source {
-            await start(source)
-        }
-    }
-
-    func stop() async {
-        if let stream { try? await stream.stopCapture() }
-        stream = nil
-    }
-
-    func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
+    nonisolated func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let status = attachments.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
@@ -148,19 +203,30 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         else { return }
         // Changed areas, in points; scaled up (and padded), so a wrong guess only copies more.
         let rects = (attachments.first?[.dirtyRects] as? [NSDictionary])?.compactMap { CGRect(dictionaryRepresentation: $0) }
-        lock.lock()
-        latest = pb
-        serial &+= 1
-        if let rects, let d = dirty {
-            dirty = rects.reduce(d) { $0.union(CGRect(x: $1.minX * pointScale, y: $1.minY * pointScale, width: $1.width * pointScale,
-                                                      height: $1.height * pointScale).insetBy(dx: -4, dy: -4)) }
-        } else {
-            dirty = nil
+        frames.withLockUnchecked { frames in
+            guard frames.streamID == ObjectIdentifier(stream) else { return }
+            frames.latest = pb
+            frames.serial &+= 1
+            if let rects, let dirty = frames.dirty {
+                let scale = frames.pointScale
+                frames.dirty = rects.reduce(dirty) {
+                    $0.union(CGRect(x: $1.minX * scale, y: $1.minY * scale, width: $1.width * scale,
+                                    height: $1.height * scale).insetBy(dx: -4, dy: -4))
+                }
+            } else {
+                frames.dirty = nil
+            }
         }
-        lock.unlock()
     }
 
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        DispatchQueue.main.async { self.onError?("Capture stopped: \(error.localizedDescription)") }
+    nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
+        Task { @MainActor in
+            guard self.stream === stream else { return }
+            self.stream = nil
+            clearFrames()
+            if !resting, !shuttingDown, (error as? SCStreamError)?.code != .userStopped {
+                onError?("Capture stopped: \(error.localizedDescription)")
+            }
+        }
     }
 }

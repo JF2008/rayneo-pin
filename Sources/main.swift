@@ -18,7 +18,7 @@ if CommandLine.arguments.contains("--check-permission") {
     }
     print("* = current sound output (what head tracking follows)")
 } else if let i = CommandLine.arguments.firstIndex(of: "--settings-snapshot"), CommandLine.arguments.count > i + 1 {
-    SettingsSnapshot.run(URL(fileURLWithPath: CommandLine.arguments[i + 1]))
+    MainActor.assumeIsolated { SettingsSnapshot.run(URL(fileURLWithPath: CommandLine.arguments[i + 1])) }
 } else if let i = CommandLine.arguments.firstIndex(of: "--render-lab") {
     _ = NSApplication.shared
     let dir = CommandLine.arguments.count > i + 1 ? CommandLine.arguments[i + 1] : NSTemporaryDirectory() + "rayneopin-lab"
@@ -47,9 +47,11 @@ if CommandLine.arguments.contains("--check-permission") {
     }
     RunLoop.main.run()
 } else {
-    let app = NSApplication.shared
-    let delegate = AppDelegate()
-    app.delegate = delegate
-    app.setActivationPolicy(.accessory)
-    app.run()
+    MainActor.assumeIsolated {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        app.run()
+    }
 }

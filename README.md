@@ -36,12 +36,16 @@ If the default SDK cannot compile SwiftUI, see the [SDK selection notes](docs/de
 - Virtual Display fences the glasses' own display off from the cursor and moves stray windows out (Accessibility permission). Ultrawide modes are wider than the field of view: turn your head or zoom out.
 - **Side screens:** extra 1920×1080 virtual displays left and right of the pinned one.
 
+## Virtual environments
+
+In **Settings → Virtual Environments**, choose a bundled 360° scene. **Moonveil Grove** and **Orbital Observatory** are 16K. **Lakeside Night** is 8K. Use **Desktop size** to make room for the view, or press **⌃⌥H** to hide or show the desktop. RayNeoPin pauses capture while the desktop is hidden.
+
 ## Head tracking
 
 | Source | |
 |---|---|
-| **Glasses + AirPods** (recommended) | Glasses IMU for motion; AirPods heading cancels yaw drift |
-| **Glasses Only** | IMU only |
+| **Glasses Only** (default) | Glasses IMU for motion, with calibrated compass correction in Pinned |
+| **Glasses + AirPods** | Glasses IMU for motion, with AirPods heading to reduce yaw drift |
 | **AirPods Only** | AirPods attitude, ~25 Hz over Bluetooth, extrapolated to display time |
 
 **AirPods calibration.** Guided once: turn left, then right; look up, then down. Each side fills only as far as both devices agree, so glitches can't fill it. Saved per pair and per earbud; **Recalibrate AirPods** starts over.
@@ -61,6 +65,7 @@ If the default SDK cannot compile SwiftUI, see the [SDK selection notes](docs/de
 | ⌃⌥F | Toggle the selected follow style |
 | ⌃⌥↑ / ↓ | Screen height ±2° |
 | ⌃⌥G | Turn-sensitivity calibration (start / finish) |
+| ⌃⌥H | Hide or show the desktop in a virtual environment |
 | ⌃⌥D | Developer overlay |
 | ⌘, | Settings |
 | ⌃⌥Q | Quit |
@@ -73,7 +78,7 @@ If the default SDK cannot compile SwiftUI, see the [SDK selection notes](docs/de
 |---|---|
 | **Gyro** | In Settings → Head Tracking, choose **Calibrate 3 s…** or **Calibrate 30 s…**. Leave the glasses flat and connected until the chime. The longer option averages more samples for slow drift. |
 | **Turn sensitivity** | ⌃⌥G, one full turn back to the same point, ⌃⌥G. Rejected if the turn wasn't whole. |
-| **FOV** | If the screen slides with your turn, adjust with ⌃⌥L / ⌃⌥K. Default 43° diagonal. |
+| **FOV** | If the screen slides with your turn, adjust with ⌃⌥L / ⌃⌥K. Default 46° diagonal for the Air 4 Pro. |
 
 ## Rest
 
@@ -88,7 +93,7 @@ Off-head (proximity sensor: ~1200 off, 65535 worn) or unplugged: capture, render
 | Symptom | Fix |
 |---|---|
 | Glasses black, permission notice | Privacy & Security › Screen & System Audio Recording › RayNeoPin |
-| Slow sideways drift | **Calibrate 30 s…** in Head Tracking, or Glasses + AirPods |
+| Slow sideways drift | **Calibrate Compass…** in Head Tracking for Pinned with Glasses Only. **Calibrate 30 s…** also refines the gyro bias. |
 | Screen swims when turning | FOV (⌃⌥L / ⌃⌥K) or turn-sensitivity calibration |
 | AirPods unused | Recenter; check Motion & Fitness access and *Connect to This Mac* |
 | Anything else | Check the developer overlay for live status |
@@ -114,6 +119,7 @@ IMU report `0x65`, little-endian. Device frame: x right, y up, z toward the face
 | 4 | Accelerometer, `float[3]`, m/s² |
 | 16 | Gyro, `float[3]`, °/s |
 | 28 | Temperature, °C |
+| 32, 36, 52 | Magnetometer axes, three floats |
 | 40 | Tick, `u32`, 100 µs |
 | 44 | Proximity |
 
@@ -165,7 +171,7 @@ Acks are `0xC8`; byte 8 carries sleep `0x41` / wake `0x42` (not sent by every fi
 
 Run the [logic tests](docs/development.md#local-checks) and [render lab](TESTING.md) on your Mac. See [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines.
 
-Open work: magnetometer fusion, a notarized release, support for other RayNeo models.
+Open work: a notarized release and support for other RayNeo models.
 
 ## License
 

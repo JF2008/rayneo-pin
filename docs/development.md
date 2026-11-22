@@ -46,7 +46,6 @@ Command-line flags:
 
 Open work:
 
-- Magnetometer fusion for absolute heading.
 - A signed, notarized release.
 - Reports from other RayNeo models.
 
